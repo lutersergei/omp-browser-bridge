@@ -126,7 +126,7 @@ omp:
        { action: "select", ref: 2, value: "pro" },
        { action: "check", ref: 3 },
        { action: "click", ref: 4 },
-       { action: "wait", text: "created ada@example.com", timeoutMs: 5000 }
+       { action: "wait", selector: "[role=status]", exactText: "created ada@example.com", timeoutMs: 5000 }
      ],
      snapshot: true
    }

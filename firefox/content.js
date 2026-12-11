@@ -730,7 +730,7 @@
     return [desc, note].filter(Boolean).join(" ");
   }
 
-  function check({ selector, text, gone, frameSelector } = {}) {
+  function check({ selector, text, exactText, exactValue, gone, frameSelector } = {}) {
     let found = true;
     let root = document;
     if (frameSelector) {
@@ -757,6 +757,15 @@
         }
       }
       found = !!el && visible(el);
+      if (exactText !== undefined || exactValue !== undefined) {
+        if (!found) return { matches: false, observed: el ? "hidden" : "missing" };
+        if (exactValue !== undefined && el.type === "password") throw new Error("Cannot inspect password values");
+        const actual = exactValue !== undefined ? el.value : (el.innerText ?? el.textContent).trim();
+        return {
+          matches: actual === (exactValue ?? exactText),
+          observed: typeof actual === "string" ? JSON.stringify(actual.slice(0, 160)) : "no value",
+        };
+      }
     }
     if (found && text) {
       const bodyText = textContentDeep(root.body || root.documentElement);

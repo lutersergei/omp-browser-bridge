@@ -21,6 +21,7 @@ interface PingResult {
   version: string;
   paused: boolean;
   browserSession?: string;
+  exactWait?: boolean;
   userAgent?: string;
 }
 
@@ -103,15 +104,18 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     return id !== undefined && agentTabs.has(id) ? "read" : "exec";
   }
 
+  let supportsExactWait = false;
   async function getBridge(): Promise<FirefoxBridge> {
     if (!enabled) throw new Error("Firefox control is off; the user enables it with /firefox on");
     if (!bridge || bridge.closed) {
+      supportsExactWait = false;
       agentTabs.clear();
       currentTab = undefined;
       bridge = await FirefoxBridge.connect();
       try {
         const ping = await bridge.call<PingResult>("ping", {}, { timeoutMs: 3000 });
         activeBrowserSession = ping.browserSession;
+        supportsExactWait = ping.exactWait === true;
       } catch {}
     }
     return bridge;
@@ -516,6 +520,8 @@ export default function firefoxExtension(pi: ExtensionAPI) {
             frameSelector: z.string().optional().describe("CSS selector of an iframe containing the target selector"),
             value: z.string().optional(),
             text: z.string().optional().describe("wait: text to appear"),
+            exactText: z.string().optional().describe("wait: exact visible element text (trimmed); requires selector"),
+            exactValue: z.string().optional().describe("wait: exact element value, including empty string; requires selector"),
             url: z.string().optional().describe("wait: URL substring"),
             gone: z.boolean().optional().describe("wait: until selector/text disappears"),
             files: z.array(z.string()).optional().describe("upload: local file paths"),
@@ -530,6 +536,10 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     approval: "exec",
     async execute(_id, params, signal, _onUpdate, ctx) {
       const id = requireTab(params.tabId);
+      if (params.steps.some(step => step.exactText !== undefined || step.exactValue !== undefined)) {
+        await getBridge();
+        if (!supportsExactWait) throw new Error("Update the Firefox add-on to use exact waits");
+      }
       const steps = [];
       for (const step of params.steps) {
         steps.push(step.action === "upload" ? { ...step, files: await stageFiles(step.files, ctx.cwd, signal) } : step);

@@ -658,7 +658,12 @@ async function navigate({ tabId, url, action, timeoutMs = 20000 }) {
   return { ...(await tabInfo(tabId)), loaded };
 }
 
-async function waitFor(tabId, { selector, text, url, gone, frameSelector, timeoutMs = 10000 }) {
+async function waitFor(tabId, { selector, text, exactText, exactValue, url, gone, frameSelector, timeoutMs = 10000 }) {
+  const expected = exactValue ?? exactText;
+  if (expected !== undefined && (!selector || text !== undefined || gone || (exactText !== undefined && exactValue !== undefined))) {
+    throw new Error("Exact wait requires a selector and one of exactText/exactValue; do not combine it with text or gone");
+  }
+  let observed = "not checked";
   if (!selector && !text && !url) throw new Error("wait needs selector, text, or url");
   const deadline = Date.now() + timeoutMs;
   let pollDelay = 40;
@@ -671,14 +676,23 @@ async function waitFor(tabId, { selector, text, url, gone, frameSelector, timeou
     }
     if ((selector || text) && (!url || ok)) {
       try {
-        ok = await sendTab(tabId, "check", { selector, text, gone: !!gone, frameSelector }, 3000);
+        const result = await sendTab(tabId, "check", { selector, text, exactText, exactValue, gone: !!gone, frameSelector }, 3000);
+        if (expected === undefined) ok = result;
+        else {
+          if (typeof result?.matches !== "boolean") throw new Error("Update the Firefox add-on to use exact waits");
+          ok = result.matches;
+          observed = result.observed;
+        }
       } catch (e) {
         if (!isNavigationError(e) && !/timed out|returned nothing/.test(e.message)) throw e;
         ok = false;
       }
     }
     if (ok) return;
-    if (Date.now() > deadline) throw new Error(`wait timed out after ${timeoutMs}ms`);
+    if (Date.now() > deadline) {
+      const detail = expected === undefined ? "" : `: ${selector} expected ${JSON.stringify(expected.slice(0, 160))}, last observed ${observed}`;
+      throw new Error(`wait timed out after ${timeoutMs}ms${detail}`);
+    }
     await sleep(pollDelay);
     pollDelay = Math.min(pollDelay * 1.5, 200);
   }
@@ -686,7 +700,7 @@ async function waitFor(tabId, { selector, text, url, gone, frameSelector, timeou
 
 const methods = {
   async ping() {
-    return { version: VERSION, paused, browserSession, userAgent: navigator.userAgent };
+    return { version: VERSION, paused, browserSession, userAgent: navigator.userAgent, exactWait: true };
   },
 
   async stageFile({ id, name, type, data }) {
