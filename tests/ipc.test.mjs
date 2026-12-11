@@ -5,6 +5,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { isValidEndpointForPid } from "../scripts/install-host.mjs";
 
@@ -58,6 +59,99 @@ describe("file upload chunk invariant", () => {
     );
   });
 });
+const le = os.endianness() === "LE";
+
+function encodeNativeFrame(msg) {
+  const body = Buffer.from(JSON.stringify(msg));
+  const header = Buffer.alloc(4);
+  if (le) header.writeUInt32LE(body.length);
+  else header.writeUInt32BE(body.length);
+  return Buffer.concat([header, body]);
+}
+
+async function* readNativeFrames(stream) {
+  let buffer = Buffer.alloc(0);
+  for await (const chunk of stream) {
+    buffer = Buffer.concat([buffer, chunk]);
+    while (buffer.length >= 4) {
+      const length = le ? buffer.readUInt32LE() : buffer.readUInt32BE();
+      if (buffer.length < length + 4) break;
+      const frame = JSON.parse(buffer.subarray(4, length + 4));
+      buffer = buffer.subarray(length + 4);
+      yield frame;
+    }
+  }
+}
+
+async function nextValue(iterator, description) {
+  let timer;
+  try {
+    const { value, done } = await Promise.race([
+      iterator.next(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`No ${description} received`)), 2000);
+      }),
+    ]);
+    assert.ok(!done, `${description} stream closed early`);
+    return value;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function exerciseHandoff(reader, sendNative, endpoint, first) {
+  const second = net.createConnection(endpoint);
+  const firstLines = createInterface({ input: first });
+  const secondLines = createInterface({ input: second });
+  const firstReader = firstLines[Symbol.asyncIterator]();
+  const secondReader = secondLines[Symbol.asyncIterator]();
+  const write = (socket, message) => socket.write(`${JSON.stringify(message)}\n`);
+  const next = async (lines) => JSON.parse(await nextValue(lines, "client message"));
+  try {
+    await new Promise((resolve, reject) => {
+      second.once("connect", resolve);
+      second.once("error", reject);
+    });
+    const connected = await reader.nextMessage();
+    assert.equal(connected.count, 2);
+    assert.deepEqual(connected.sessions, []);
+    const register = { id: 1, method: "registerSession", params: { label: "Same project" } };
+    write(first, register);
+    const firstRegistration = await reader.nextMessage();
+    assert.deepEqual(await next(firstReader), { id: 1, ok: true });
+    const [firstSession] = firstRegistration.sessions;
+    write(second, register);
+    const secondRegistration = await reader.nextMessage();
+    assert.deepEqual(await next(secondReader), { id: 1, ok: true });
+    const secondSession = secondRegistration.sessions.find(({ id }) => id !== firstSession.id);
+    assert.equal(secondSession.label, firstSession.label);
+
+    const tab = { id: 38, title: "Keep unsaved form" };
+    const handoff = { type: "tabHandoff", handoffId: 7, clientId: secondSession.id, tab };
+    sendNative(handoff);
+    assert.deepEqual(await next(secondReader), { type: "tabHandoff", handoffId: 7, tab });
+    const ack = { type: "tabHandoffResult", handoffId: 7, ok: true };
+    write(first, { ...ack, clientId: secondSession.id });
+    assert.deepEqual(await reader.nextMessage(), { ...ack, clientId: firstSession.id });
+    write(second, ack);
+    assert.deepEqual(await reader.nextMessage(), { ...ack, clientId: secondSession.id });
+
+    second.end();
+    const disconnected = await reader.nextMessage();
+    assert.deepEqual(disconnected.sessions, [firstSession]);
+    sendNative(handoff);
+    assert.deepEqual(await reader.nextMessage(), { ...ack, clientId: secondSession.id, ok: false });
+
+    write(first, { ...register, id: 2 });
+    await reader.nextMessage();
+    assert.deepEqual(await next(firstReader), { id: 2, ok: true }, "No handoff event leaked to the first client");
+  } finally {
+    firstLines.close();
+    secondLines.close();
+    second.destroy();
+  }
+}
+
 describe("host process IPC round-trip", () => {
   it("spawns host.mjs, receives clients frame for hello, routes socket round-trip, and shuts down on stdin end", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-ipc-test-"));
@@ -68,105 +162,14 @@ describe("host process IPC round-trip", () => {
     }
     const currentDir = path.dirname(fileURLToPath(import.meta.url));
     const hostScript = path.resolve(currentDir, "..", "host", "host.mjs");
-    const le = os.endianness() === "LE";
-
-    function encodeNativeFrame(msg) {
-      const body = Buffer.from(JSON.stringify(msg));
-      const header = Buffer.alloc(4);
-      if (le) header.writeUInt32LE(body.length, 0);
-      else header.writeUInt32BE(body.length, 0);
-      return Buffer.concat([header, body]);
-    }
-
-    class NativeMessageReader {
-      constructor(readableStream) {
-        this.stream = readableStream;
-        this.chunks = [];
-        this.totalLen = 0;
-        this.waiters = [];
-
-        this.stream.on("data", (chunk) => {
-          this.chunks.push(chunk);
-          this.totalLen += chunk.length;
-          this.flush();
-        });
-        this.stream.on("end", () => {
-          while (this.waiters.length > 0) {
-            const w = this.waiters.shift();
-            w.reject(new Error("Native message stream closed prematurely"));
-          }
-        });
-        this.stream.on("error", (err) => {
-          while (this.waiters.length > 0) {
-            const w = this.waiters.shift();
-            w.reject(err);
-          }
-        });
-      }
-
-      flush() {
-        while (this.totalLen >= 4) {
-          let len;
-          if (this.chunks[0].length >= 4) {
-            len = le ? this.chunks[0].readUInt32LE(0) : this.chunks[0].readUInt32BE(0);
-          } else {
-            const head = Buffer.concat(this.chunks, 4);
-            len = le ? head.readUInt32LE(0) : head.readUInt32BE(0);
-          }
-
-          if (this.totalLen < 4 + len) break;
-
-          const combined = Buffer.concat(this.chunks, 4 + len);
-          const raw = combined.subarray(4, 4 + len);
-
-          let toConsume = 4 + len;
-          while (this.chunks.length > 0 && toConsume > 0) {
-            if (this.chunks[0].length <= toConsume) {
-              toConsume -= this.chunks[0].length;
-              this.chunks.shift();
-            } else {
-              this.chunks[0] = this.chunks[0].subarray(toConsume);
-              toConsume = 0;
-            }
-          }
-          this.totalLen -= (4 + len);
-
-          const waiter = this.waiters.shift();
-          if (waiter) {
-            try {
-              const msg = JSON.parse(raw.toString("utf8"));
-              waiter.resolve(msg);
-            } catch (err) {
-              waiter.reject(err);
-            }
-          }
-        }
-      }
-
-      nextMessage(timeoutMs = 5000) {
-        return new Promise((resolve, reject) => {
-          const timer = setTimeout(() => reject(new Error("Timeout waiting for native message")), timeoutMs);
-          this.waiters.push({
-            resolve: (msg) => {
-              clearTimeout(timer);
-              resolve(msg);
-            },
-            reject: (err) => {
-              clearTimeout(timer);
-              reject(err);
-            },
-          });
-          this.flush();
-        });
-      }
-    }
 
     const hostProc = spawn(process.execPath, [hostScript], {
       env: { ...process.env, OMP_FIREFOX_DIR: tmpDir },
       stdio: ["pipe", "pipe", "inherit"],
     });
 
-    const reader = new NativeMessageReader(hostProc.stdout);
+    const frames = readNativeFrames(hostProc.stdout);
+    const reader = { nextMessage: () => nextValue(frames, "native frame") };
 
     try {
       // 1. Send native-messaging hello frame
@@ -174,7 +177,7 @@ describe("host process IPC round-trip", () => {
 
       // 2. Expect host reply: { type: "clients", count: 0 }
       const helloReply = await reader.nextMessage();
-      assert.deepEqual(helloReply, { type: "clients", count: 0 });
+      assert.deepEqual(helloReply, { type: "clients", count: 0, sessions: [] });
 
       // 3. Wait for host to write metadata file and listen on socket
       const metaPath = path.join(tmpDir, `${hostProc.pid}.json`);
@@ -202,7 +205,7 @@ describe("host process IPC round-trip", () => {
 
       // Host notifies extension about new client count: count: 1
       const clientConnectMsg = await reader.nextMessage();
-      assert.deepEqual(clientConnectMsg, { type: "clients", count: 1 });
+      assert.deepEqual(clientConnectMsg, { type: "clients", count: 1, sessions: [] });
 
       // 5. Send RPC request from socket client
       socket.setEncoding("utf8");
@@ -217,13 +220,14 @@ describe("host process IPC round-trip", () => {
         });
       });
 
-      socket.write(`${JSON.stringify({ id: 42, method: "ping", params: {} })}\n`);
+      socket.write(`${JSON.stringify({ id: 42, clientId: 999, method: "ping", params: {} })}\n`);
 
       // Host forwards to extension as a native message { type: "request", id: <seq>, method: "ping", params: {} }
       const extRequest = await reader.nextMessage();
       assert.equal(extRequest.type, "request");
       assert.equal(extRequest.method, "ping");
       assert.ok(extRequest.id > 0);
+      assert.notEqual(extRequest.clientId, 999);
 
       // Extension replies to host via stdin: { type: "response", id: <seq>, ok: true, result: { version: "0.2.3" } }
       hostProc.stdin.write(
@@ -239,11 +243,13 @@ describe("host process IPC round-trip", () => {
       const rpcReply = await socketResponsePromise;
       assert.deepEqual(rpcReply, { id: 42, ok: true, result: { version: "0.2.3" } });
 
+      await exerciseHandoff(reader, (msg) => hostProc.stdin.write(encodeNativeFrame(msg)), endpoint, socket);
+
       // Cleanly close socket
       socket.end();
       // Host sends updated client count: count: 0
       const clientDisconnectMsg = await reader.nextMessage();
-      assert.deepEqual(clientDisconnectMsg, { type: "clients", count: 0 });
+      assert.deepEqual(clientDisconnectMsg, { type: "clients", count: 0, sessions: [] });
 
       // 6. Close host stdin -> triggers host shutdown
       hostProc.stdin.end();
@@ -270,11 +276,11 @@ describe("host process IPC round-trip", () => {
     }
   });
 
-  it("spawns compiled Rust omp-firefox-host binary, receives clients frame for hello, routes socket round-trip, and shuts down on stdin end", async () => {
+  it("spawns compiled Rust omp-firefox-host binary, receives clients frame for hello, routes socket round-trip, and shuts down on stdin end", async (t) => {
     const currentDir = path.dirname(fileURLToPath(import.meta.url));
     const rustBinPath = path.resolve(currentDir, "..", "target", "debug", process.platform === "win32" ? "omp-firefox-host.exe" : "omp-firefox-host");
     if (!fs.existsSync(rustBinPath)) {
-      return; // Skip if binary is not yet compiled
+      return t.skip("Rust host binary not built");
     }
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rust-ipc-test-"));
@@ -283,82 +289,14 @@ describe("host process IPC round-trip", () => {
         fs.chmodSync(tmpDir, 0o700);
       } catch {}
     }
-    const le = os.endianness() === "LE";
-
-    function encodeNativeFrame(msg) {
-      const body = Buffer.from(JSON.stringify(msg));
-      const header = Buffer.alloc(4);
-      if (le) header.writeUInt32LE(body.length, 0);
-      else header.writeUInt32BE(body.length, 0);
-      return Buffer.concat([header, body]);
-    }
-
-    class NativeMessageReader {
-      constructor(readableStream) {
-        this.stream = readableStream;
-        this.chunks = [];
-        this.totalLen = 0;
-        this.waiters = [];
-
-        this.stream.on("data", (chunk) => {
-          this.chunks.push(chunk);
-          this.totalLen += chunk.length;
-          this.flush();
-        });
-      }
-
-      flush() {
-        while (this.totalLen >= 4) {
-          let len;
-          if (this.chunks[0].length >= 4) {
-            len = le ? this.chunks[0].readUInt32LE(0) : this.chunks[0].readUInt32BE(0);
-          } else {
-            const head = Buffer.concat(this.chunks, 4);
-            len = le ? head.readUInt32LE(0) : head.readUInt32BE(0);
-          }
-
-          if (this.totalLen < 4 + len) break;
-
-          const combined = Buffer.concat(this.chunks, 4 + len);
-          const raw = combined.subarray(4, 4 + len);
-
-          let toConsume = 4 + len;
-          while (this.chunks.length > 0 && toConsume > 0) {
-            if (this.chunks[0].length <= toConsume) {
-              toConsume -= this.chunks[0].length;
-              this.chunks.shift();
-            } else {
-              this.chunks[0] = this.chunks[0].subarray(toConsume);
-              toConsume = 0;
-            }
-          }
-          this.totalLen -= (4 + len);
-
-          const parsed = JSON.parse(raw.toString("utf8"));
-          const waiter = this.waiters.shift();
-          if (waiter) waiter(parsed);
-          else this.chunks.push({ parsed });
-        }
-      }
-
-      nextMessage(timeoutMs = 5000) {
-        return new Promise((resolve, reject) => {
-          const timer = setTimeout(() => reject(new Error("Timeout waiting for native message")), timeoutMs);
-          this.waiters.push((msg) => {
-            clearTimeout(timer);
-            resolve(msg);
-          });
-          this.flush();
-        });
-      }
-    }
 
     const hostProc = spawn(rustBinPath, [], {
       env: { ...process.env, OMP_FIREFOX_DIR: tmpDir },
       stdio: ["pipe", "pipe", "inherit"],
     });
 
-    const reader = new NativeMessageReader(hostProc.stdout);
+    const frames = readNativeFrames(hostProc.stdout);
+    const reader = { nextMessage: () => nextValue(frames, "native frame") };
 
     try {
       // Send extension hello message
@@ -415,9 +353,9 @@ describe("host process IPC round-trip", () => {
 
       // Test RPC routing to extension and response back
       const rpcReqPromise = reader.nextMessage();
-      clientSocket.write(`${JSON.stringify({ id: 202, method: "tabs", params: { action: "list" } })}\n`);
+      clientSocket.write(`${JSON.stringify({ id: 202, method: "ping", params: {} })}\n`);
       const rpcReq = await rpcReqPromise;
-      assert.equal(rpcReq.method, "tabs");
+      assert.equal(rpcReq.method, "ping");
 
       // Extension responds
       const rpcAnswerPromise = new Promise((resolve) => {
@@ -431,6 +369,8 @@ describe("host process IPC round-trip", () => {
       assert.equal(rpcAnswer.id, 202);
       assert.equal(rpcAnswer.ok, true);
       assert.deepEqual(rpcAnswer.result, [{ id: 1, title: "Test" }]);
+
+      await exerciseHandoff(reader, (msg) => hostProc.stdin.write(encodeNativeFrame(msg)), meta.endpoint, clientSocket);
 
       clientSocket.destroy();
       hostProc.stdin.end();

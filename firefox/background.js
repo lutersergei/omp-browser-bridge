@@ -5,6 +5,10 @@ const VERSION = browser.runtime.getManifest().version;
 let port = null;
 let retryMs = 2000;
 let clients = 0;
+let sessions = null;
+let portGeneration = 0;
+let handoffSequence = 0;
+const pendingHandoffs = new Map();
 let paused = false;
 let allowEval = false;
 let groupTabs = true;
@@ -39,7 +43,7 @@ browser.storage.onChanged.addListener((changes, area) => {
   }
 });
 
-const agentTabs = new Set();
+const agentTabs = new Map(); // tab id → bridge connection that opened it
 const groupByWindow = new Map();
 const activity = []; // in-memory ring buffer (max 50)
 // Upload staging: omp streams files in base64 chunks (native messaging caps each message at 1 MB).
@@ -136,10 +140,47 @@ browser.commands.onCommand.addListener((command) => {
   }
 });
 
+function sessionKey(clientId) {
+  return `${browserSession}:${portGeneration}:${clientId}`;
+}
+
+async function handoffCurrentTab(key, tabId) {
+  const source = port;
+  const session = sessions?.find((item) => sessionKey(item.id) === key);
+  if (!source || !session) return { ok: false, error: "That OMP session disconnected. Choose a connected session." };
+  if (paused) return { ok: false, error: "Resume agent control before sending this tab." };
+  if (!Number.isInteger(tabId)) return { ok: false, error: "No current tab to send." };
+  let tab;
+  try {
+    tab = await browser.tabs.get(tabId);
+  } catch {
+    return { ok: false, error: "That tab was closed. Reopen this popup on the tab you want to send." };
+  }
+  if (!tab.active || tab.url?.startsWith("moz-extension://")) {
+    return { ok: false, error: "Reopen this popup on the tab you want to send." };
+  }
+  if (port !== source || !sessions?.some((item) => item.id === session.id)) {
+    return { ok: false, error: "That OMP session disconnected. Choose a connected session." };
+  }
+  if (paused) return { ok: false, error: "Resume agent control before sending this tab." };
+
+  const handoffId = ++handoffSequence;
+  const delivery = new Promise((resolve) => pendingHandoffs.set(handoffId, { clientId: session.id, resolve }));
+  try {
+    source.postMessage({ type: "tabHandoff", handoffId, clientId: session.id, tab: { id: tabId, title: tab.title } });
+    const ok = await withTimeout(delivery, 5000, "Sending tab");
+    return ok ? { ok: true } : { ok: false, error: "The OMP session could not accept this tab. Choose a connected session." };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  } finally {
+    pendingHandoffs.delete(handoffId);
+  }
+}
+
 async function getState() {
   const tabList = [];
   const extPrefix = browser.runtime.getURL("");
-  for (const tabId of Array.from(agentTabs)) {
+  for (const tabId of Array.from(agentTabs.keys())) {
     try {
       const t = await browser.tabs.get(tabId);
       if (t.url && (t.url.startsWith("moz-extension://") || t.url.startsWith(extPrefix))) {
@@ -162,6 +203,7 @@ async function getState() {
     browserSession,
     hostConnected,
     clients,
+    sessions: sessions?.map(({ id, label }) => ({ key: sessionKey(id), label, id })) ?? [],
     paused,
     allowEval,
     groupTabs,
@@ -186,6 +228,8 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     switch (msg.type) {
       case "state":
         return getState();
+      case "handoffCurrentTab":
+        return handoffCurrentTab(msg.sessionKey, msg.tabId);
       case "setPaused":
         paused = typeof msg.paused === "boolean" ? msg.paused : !paused;
         await browser.storage.local.set({ paused });
@@ -203,7 +247,7 @@ browser.runtime.onMessage.addListener((msg, sender) => {
         broadcastState();
         return { ok: true, groupTabs };
     case "closeAgentTabs": {
-      const ids = Array.from(agentTabs);
+      const ids = Array.from(agentTabs.keys());
       agentTabs.clear();
       if (ids.length) {
         await removeTabs(ids);
@@ -234,24 +278,29 @@ browser.runtime.onMessage.addListener((msg, sender) => {
 
 function connect() {
   try {
-    port = browser.runtime.connectNative(HOST_NAME);
+    const source = browser.runtime.connectNative(HOST_NAME);
+    port = source;
+    portGeneration++;
     hostConnected = true;
     lastDisconnectError = null;
-    port.onMessage.addListener(onHostMessage);
-    port.onDisconnect.addListener((p) => {
+    source.onMessage.addListener((msg) => onHostMessage(msg, source));
+    source.onDisconnect.addListener((p) => {
+      if (port !== source) return;
       const err = p.error?.message || "Host process disconnected";
       console.warn("omp host disconnected:", err);
       port = null;
       hostConnected = false;
       lastDisconnectError = err;
       clients = 0;
+      sessions = null;
+      for (const pending of pendingHandoffs.values()) pending.resolve(false);
       updateBadge();
       broadcastState();
       restoreGroups().catch(() => {});
       setTimeout(connect, retryMs);
       retryMs = Math.min(retryMs * 2, 60000);
     });
-    port.postMessage({ type: "hello", version: VERSION, browserSession });
+    source.postMessage({ type: "hello", version: VERSION, browserSession });
     updateBadge();
     broadcastState();
   } catch (e) {
@@ -265,11 +314,21 @@ function connect() {
   }
 }
 
-async function onHostMessage(msg) {
+async function onHostMessage(msg, source) {
+  if (port !== source) return;
+  if (msg.type === "tabHandoffResult") {
+    const pending = pendingHandoffs.get(msg.handoffId);
+    if (pending && pending.clientId === msg.clientId) pending.resolve(msg.ok === true);
+    return;
+  }
   if (msg.type === "clients") {
     retryMs = 2000;
     const prevClients = clients;
     clients = msg.count;
+    sessions = Array.isArray(msg.sessions) ? msg.sessions : null;
+    for (const pending of pendingHandoffs.values()) {
+      if (!sessions?.some(({ id }) => id === pending.clientId)) pending.resolve(false);
+    }
     hostConnected = true;
     lastDisconnectError = null;
     updateBadge();
@@ -290,7 +349,7 @@ async function onHostMessage(msg) {
     const fn = Object.hasOwn(methods, msg.method) ? methods[msg.method] : null;
     if (!fn) throw new Error(`Unknown method ${msg.method}`);
     if (paused && !isPing) throw new Error(PAUSE_ERROR);
-    const result = await fn(msg.params || {});
+    const result = await fn(msg.params || {}, sessionKey(msg.clientId), source);
     reply = { type: "response", id: msg.id, ok: true, result };
     if (!quiet) {
       recordActivity(msg.method, summary, true);
@@ -303,14 +362,14 @@ async function onHostMessage(msg) {
     }
   }
   try {
-    port?.postMessage(reply);
+    if (port === source) source.postMessage(reply);
   } catch (err) {
     const sendErr = `Extension response failed to send (payload may exceed 1 MB limit): ${err?.message || err}`;
     if (!quiet) {
       recordActivity(msg.method, summary, false, sendErr);
     }
     try {
-      port?.postMessage({ type: "response", id: msg.id, ok: false, error: sendErr });
+      if (port === source) source.postMessage({ type: "response", id: msg.id, ok: false, error: sendErr });
     } catch {}
   }
 }
@@ -439,7 +498,7 @@ function takeStaged(ids) {
   });
 }
 
-async function runActSteps(tabId, steps, timeoutMs) {
+async function runActSteps(tabId, steps, timeoutMs, owner) {
   const done = [];
   for (const [i, step] of steps.entries()) {
     try {
@@ -476,10 +535,10 @@ async function runActSteps(tabId, steps, timeoutMs) {
       }
       done.push(`${step.action} ${desc}${note}`.trim());
     } catch (e) {
-      return { steps: done, error: `step ${i + 1} (${step.action}) failed: ${e.message}`, tab: await tabInfo(tabId) };
+      return { steps: done, error: `step ${i + 1} (${step.action}) failed: ${e.message}`, tab: await tabInfo(tabId, owner) };
     }
   }
-  return { steps: done, tab: await tabInfo(tabId) };
+  return { steps: done, tab: await tabInfo(tabId, owner) };
 }
 
 // Only eval (when allowed) may use executeScript({ code }).
@@ -568,9 +627,9 @@ function trackLoad(tabId, timeoutMs) {
   };
 }
 
-async function tabInfo(tabId) {
+async function tabInfo(tabId, owner) {
   const t = await browser.tabs.get(tabId);
-  return { id: t.id, windowId: t.windowId, active: t.active, title: t.title, url: t.url, status: t.status, agent: agentTabs.has(t.id), discarded: t.discarded, pinned: !!t.pinned };
+  return { id: t.id, windowId: t.windowId, active: t.active, title: t.title, url: t.url, status: t.status, agent: owner !== undefined && agentTabs.get(t.id) === owner, discarded: t.discarded, pinned: !!t.pinned };
 }
 
 async function groupAgentTab(tabId) {
@@ -616,8 +675,9 @@ async function groupAgentTab(tabId) {
 }
 
 browser.tabs.onCreated.addListener((tab) => {
-  if (tab.id !== undefined && tab.openerTabId !== undefined && agentTabs.has(tab.openerTabId)) {
-    agentTabs.add(tab.id);
+  const owner = agentTabs.get(tab.openerTabId);
+  if (tab.id !== undefined && owner !== undefined) {
+    agentTabs.set(tab.id, owner);
     groupAgentTab(tab.id).catch(() => {});
     broadcastState();
   }
@@ -641,7 +701,7 @@ browser.tabs.onActivated.addListener((activeInfo) => {
   }
 });
 
-async function navigate({ tabId, url, action, timeoutMs = 20000 }) {
+async function navigate({ tabId, url, action, timeoutMs = 20000 }, owner) {
   const load = trackLoad(tabId, timeoutMs);
   try {
     if (url) await browser.tabs.update(tabId, { url });
@@ -655,7 +715,7 @@ async function navigate({ tabId, url, action, timeoutMs = 20000 }) {
   }
   const loaded = await load.settleIfIdle(350);
   broadcastState();
-  return { ...(await tabInfo(tabId)), loaded };
+  return { ...(await tabInfo(tabId, owner)), loaded };
 }
 
 async function waitFor(tabId, { selector, text, exactText, exactValue, url, gone, frameSelector, timeoutMs = 10000 }) {
@@ -700,7 +760,7 @@ async function waitFor(tabId, { selector, text, exactText, exactValue, url, gone
 
 const methods = {
   async ping() {
-    return { version: VERSION, paused, browserSession, userAgent: navigator.userAgent, exactWait: true };
+    return { version: VERSION, paused, browserSession, userAgent: navigator.userAgent, exactWait: true, tabHandoff: sessions !== null };
   },
 
   async stageFile({ id, name, type, data }) {
@@ -722,26 +782,26 @@ const methods = {
     return { parts: entry.parts.length };
   },
 
-  async tabs({ action = "list", tabId, url, active = false, timeoutMs }) {
+  async tabs({ action = "list", tabId, url, active = false, timeoutMs }, owner, source) {
     switch (action) {
       case "list": {
         const tabs = await browser.tabs.query({});
         return tabs.map((t) => ({
-          id: t.id, windowId: t.windowId, active: t.active, title: t.title, url: t.url, agent: agentTabs.has(t.id), discarded: t.discarded, pinned: !!t.pinned,
+          id: t.id, windowId: t.windowId, active: t.active, title: t.title, url: t.url, agent: agentTabs.get(t.id) === owner, discarded: t.discarded, pinned: !!t.pinned,
         }));
       }
       case "open": {
         const tab = await browser.tabs.create({ url: "about:blank", active: !!active });
         if (tab.id === undefined) throw new Error("Created tab has no id");
-        if (!hostConnected || !port) {
+        if (port !== source) {
           removeTab(tab.id).catch(() => {});
           throw new Error("Host disconnected while opening tab");
         }
-        agentTabs.add(tab.id);
+        agentTabs.set(tab.id, owner);
         await groupAgentTab(tab.id);
         broadcastState();
-        if (url) return navigate({ tabId: tab.id, url, timeoutMs });
-        return tabInfo(tab.id);
+        if (url) return navigate({ tabId: tab.id, url, timeoutMs }, owner);
+        return tabInfo(tab.id, owner);
       }
       case "close":
         agentTabs.delete(tabId);
@@ -752,10 +812,10 @@ const methods = {
         const t = await browser.tabs.update(tabId, { active: true });
         await browser.windows.update(t.windowId, { focused: true });
         broadcastState();
-        return tabInfo(tabId);
+        return tabInfo(tabId, owner);
       }
       case "info":
-        return tabInfo(tabId);
+        return tabInfo(tabId, owner);
       default:
         throw new Error(`Unknown tabs action ${action}`);
     }
@@ -763,17 +823,39 @@ const methods = {
 
   navigate,
 
+  async extract({ tabId, ...opts }) {
+    const result = await sendTab(tabId, "extract", opts);
+    if (result !== null) return result;
+    await browser.tabs.executeScript(tabId, { file: "/extract.js", frameId: 0 });
+    const loaded = await sendTab(tabId, "extract", opts);
+    if (loaded === null) throw new Error("Page navigated during extraction");
+    return loaded;
+  },
+
   async snapshot({ tabId, ...opts }) {
     return sendTab(tabId, "snapshot", opts);
   },
 
-  async act({ tabId, steps, timeoutMs = 15000 }) {
+  async act({ tabId, steps, timeoutMs = 15000 }, owner) {
     try {
-      return await runActSteps(tabId, steps, timeoutMs);
+      return await runActSteps(tabId, steps, timeoutMs, owner);
     } finally {
       // Staged uploads are single-use; drop them even when an earlier step failed.
       for (const step of steps) if (step.action === "upload") for (const id of step.files || []) staged.delete(id);
     }
+  },
+
+  async download({ tabId, ref, selector, frameSelector, expectedUrl, timeoutMs = 30000 }) {
+    if (!Number.isInteger(tabId) || (ref === undefined && !selector)) throw new Error("download needs a tabId and a ref or selector");
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 300000) {
+      throw new Error("download timeoutMs must be between 1000 and 300000");
+    }
+    return confirmClickDownload(browser.downloads, timeoutMs, async (deadlineAt) => {
+      const { incognito, cookieStoreId } = await browser.tabs.get(tabId);
+      if (paused) throw new Error(PAUSE_ERROR);
+      const target = await sendTab(tabId, "clickDownload", { ref, selector, frameSelector, expectedUrl, deadlineAt }, timeoutMs);
+      return { ...target, incognito, cookieStoreId };
+    });
   },
 
   async eval({ tabId, code, args = [], frameSelector, timeoutMs = 15000 }) {

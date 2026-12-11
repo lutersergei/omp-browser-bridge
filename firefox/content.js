@@ -18,6 +18,7 @@
   const idOf = new WeakMap();
   const byId = new Map();
   let nextId = 1;
+  const documentIds = new WeakMap();
 
   function refOf(el) {
     let id = idOf.get(el);
@@ -366,9 +367,12 @@
     flush();
     const full = lines.join("\n").replace(/\n{3,}/g, "\n\n");
     const text = full.slice(offset, offset + maxChars);
+    const doc = root.ownerDocument || document;
+    if (!documentIds.has(doc)) documentIds.set(doc, crypto.getRandomValues(new Uint32Array(4)).join("-"));
     return {
       title: (document.title || "").replace(/[\r\n]+/g, " ").trim(),
       url: location.href,
+      documentId: documentIds.get(doc),
       text,
       offset,
       total: full.length,
@@ -730,6 +734,25 @@
     return [desc, note].filter(Boolean).join(" ");
   }
 
+  function clickDownload(target) {
+    const el = resolve(target);
+    if (!el) throw new Error("Download click needs a ref or selector");
+    el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    const documentUrl = el.ownerDocument.URL;
+    let node = el;
+    while (node && !node.matches("a[href], area[href]")) node = node.parentElement ?? node.getRootNode().host;
+    const rawUrl = target.expectedUrl ?? node?.getAttribute("href");
+    if (!rawUrl) throw new Error("Provide expectedUrl for a download button without a link");
+    const expectedUrl = new URL(rawUrl, el.ownerDocument.baseURI);
+    if (expectedUrl.protocol !== "http:" && expectedUrl.protocol !== "https:") {
+      throw new Error("Firefox can only confirm HTTP(S) download links; other schemes may omit attribution");
+    }
+    const clickedAt = Date.now();
+    if (clickedAt >= target.deadlineAt) throw new Error("Download confirmation timed out before clicking");
+    click(el);
+    return { documentUrl, expectedUrl: expectedUrl.href, clickedAt };
+  }
+
   function check({ selector, text, exactText, exactValue, gone, frameSelector } = {}) {
     let found = true;
     let root = document;
@@ -842,11 +865,17 @@
       try {
         let result;
         switch (msg.op) {
+          case "extract":
+            result = window.__ompExtract?.(msg.args) ?? null;
+            break;
           case "snapshot":
             result = snapshot(msg.args);
             break;
           case "act":
             result = act(msg.args);
+            break;
+          case "clickDownload":
+            result = clickDownload(msg.args);
             break;
           case "check":
             result = check(msg.args);

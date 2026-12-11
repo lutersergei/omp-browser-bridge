@@ -379,6 +379,70 @@ body {
   gap: 6px;
 }
 
+.handoff-section {
+  padding: 10px 0 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.handoff-section h2 {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.handoff-hint, .handoff-result, #handoff-destination label {
+  color: var(--text-secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.handoff-hint:empty, .handoff-result:empty {
+  margin: 0;
+  height: 0;
+}
+
+.handoff-result[data-error] {
+  color: var(--danger);
+}
+
+#handoff-session, .handoff-send {
+  width: 100%;
+  min-height: 32px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 8px;
+  color: var(--text-primary);
+  background-color: var(--bg-card);
+  font: inherit;
+}
+
+#handoff-session {
+  margin-top: 3px;
+}
+
+.handoff-send {
+  background-color: var(--brand-soft);
+  border-color: var(--brand);
+  color: var(--brand-strong);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.handoff-send:hover:not(:disabled) {
+  background-color: var(--bg-item-hover);
+}
+
+.handoff-send:disabled {
+  background-color: var(--bg-card);
+  border-color: var(--border);
+  color: var(--text-secondary);
+  cursor: default;
+}
+
+#handoff-session:focus-visible, .handoff-send:focus-visible {
+  outline: 2px solid var(--brand-focus);
+  outline-offset: 2px;
+}
+
 .panel-header {
   display: flex;
   align-items: center;

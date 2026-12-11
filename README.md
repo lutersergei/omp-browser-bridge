@@ -88,6 +88,12 @@ Follow these steps to connect `omp` to your Firefox browser:
 | `/firefox uninstall` | Deregister the native host manifests and remove `~/.omp/firefox/host/`. |
 | `omp --firefox` | CLI flag to automatically enable Firefox bridge on session startup. |
 
+### Hand a Zen tab to a session
+
+Run `/firefox on` in each receiving OMP session. Open the bridge popup on the tab you want to share, select a session if more than one is connected, and click **Send current tab**. The tab stays open without a reload. When targeting a tab by a title or URL substring instead, choose by tab ID if multiple tabs match.
+
+These fork features require the matching OMP plugin, native host and browser add-on. When switching from the store build with the same version number, run `/firefox setup` explicitly and reload the add-on; updating only the plugin is not sufficient.
+
 ### Available Tools
 
 When enabled, the following tools become active in `omp`:
@@ -96,10 +102,12 @@ When enabled, the following tools become active in `omp`:
 | ---- | :-----------: | ----------- |
 | `firefox_tabs` | `read` (list)<br>`read` (select agent tab)<br>`exec` (open, activate, close, select user tab) | List tabs, open background agent tabs, select active tab, bring tab to front, or close tabs. Supports `target` (URL/title substring) to borrow or select existing tabs. |
 | `firefox_navigate` | `exec` | Navigate to a URL, go back/forward, or reload. Returns a fresh page snapshot by default. Supports `target` to borrow an existing matching tab instead of opening a new one. |
-| `firefox_snapshot` | `read` (agent tabs)<br>`exec` (user tabs) | Read page content as clean text with inline element references (`[N]`). Supports `viewport` or `page` scopes and CSS selectors. |
-| `firefox_act` | `exec` | Batch one or more user interactions: `click`, `dblclick`, `hover`, `focus`, `fill`, `type`, `press`, `select`, `check`, `uncheck`, `submit`, `scroll`, `wait`, `upload`. `upload` sets local files (paths relative to the working directory, up to 50 MB per step) on a file input, its label, or a container holding one; hidden inputs work and no page JavaScript is needed. |
+| `firefox_snapshot` | `read` (agent tabs)<br>`exec` (user tabs) | Read text with numbered element refs. Use `diff: true` to see changed lines of the same tab, selector, frame and character window since the previous snapshot. First read, navigation or eviction returns a new baseline. A reordered list returns the current window to preserve order. |
+| `firefox_act` | `exec` | Batch clicks, typing, scrolling, waits, uploads and other interactions. Use `wait` with `selector` and `exactText` or `exactValue` to confirm a specific visible element. A timeout reports what was observed and does not retry the action. `upload` accepts local paths (up to 50 MB per step) without page JavaScript. |
 | `firefox_eval` | `exec`<br>*(Requires popup opt-in)* | Execute async JavaScript within content script scope (`document`, `window`, and `page` = `window.wrappedJSObject` available). Disabled until "Allow page JavaScript" is toggled in the popup. |
 | `firefox_screenshot` | `read` (agent tabs)<br>`exec` (user tabs) | Capture viewport, full-page, or element screenshots as image attachments (works on background tabs). |
+| `firefox_extract` | Same as reading the tab | Read table cells in DOM order with headers, row groups and spans (`kind:"table", selector:"#orders"`), or extract cards (`kind:"items", selector:".card", fields:{title:"h2",price:".price"}`). Missing fields are `null`; follow `nextOffset` for more rows. |
+| `firefox_download` | `exec` | Click an HTTP(S) download link by `ref` or `selector` and confirm the local path, size and status. For a button supply `expectedUrl`. Firefox does not identify the initiating tab; a missing source referrer, multiple matching downloads or a timeout cannot confirm success. Do not retry the click automatically. |
 
 ### Example Prompt
 

@@ -6,6 +6,13 @@ const statusDesc = document.getElementById("status-desc");
 const setupHint = document.getElementById("setup-hint");
 const versionBadge = document.getElementById("version");
 
+const handoffSection = document.getElementById("handoff-section");
+const handoffDestination = document.getElementById("handoff-destination");
+const handoffSession = document.getElementById("handoff-session");
+const handoffHint = document.getElementById("handoff-hint");
+const handoffSend = document.getElementById("handoff-send");
+const handoffResult = document.getElementById("handoff-result");
+
 const pauseToggle = document.getElementById("pause-toggle");
 const pauseSubtext = document.getElementById("pause-toggle-subtext");
 const evalToggle = document.getElementById("eval-toggle");
@@ -25,6 +32,20 @@ let isUpdating = false;
 let pendingRefresh = false;
 let lastTabsKey = null;
 let lastActivityKey = null;
+let handoffState;
+let handoffTab;
+let lastSessionsKey;
+let sending = false;
+let deliveredSessionKey;
+
+browser.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
+  handoffTab = tab ?? null;
+  renderHandoff();
+}, () => {
+  handoffTab = null;
+  renderHandoff();
+});
+
 function formatHost(rawUrl) {
   if (!rawUrl) return "";
   try {
@@ -90,6 +111,67 @@ function renderStatus(state) {
     groupToggle.setAttribute("aria-checked", String(isGroupTabs));
   }
 }
+
+function renderHandoff() {
+  if (!handoffState) return;
+  const { hostConnected, paused, clients, sessions = [] } = handoffState;
+  handoffSection.hidden = !hostConnected;
+  if (deliveredSessionKey && !sessions.some(({ key }) => key === deliveredSessionKey)) showHandoffResult("");
+  handoffDestination.hidden = sessions.length < 2;
+  const sessionsKey = JSON.stringify(sessions);
+  if (sessionsKey !== lastSessionsKey) {
+    lastSessionsKey = sessionsKey;
+    const selected = handoffSession.value;
+    const labels = new Map();
+    for (const { label } of sessions) labels.set(label, (labels.get(label) ?? 0) + 1);
+    handoffSession.replaceChildren(
+      new Option("Choose a session", ""),
+      ...sessions.map(({ key, label, id }) => new Option(labels.get(label) > 1 ? `${label} #${id}` : label, key)),
+    );
+    if (sessions.some(({ key }) => key === selected)) handoffSession.value = selected;
+  }
+  const tabReady = Number.isInteger(handoffTab?.id) && !handoffTab.url?.startsWith("moz-extension://");
+  const hint = paused ? "Resume agent control to send this tab."
+    : !sessions.length ? clients ? "No session can receive this tab. Update OMP and reconnect." : "Run /firefox on in OMP to connect a session."
+    : handoffTab === undefined ? "Finding the current tab…"
+    : !tabReady ? "Open this popup on the tab you want to send."
+    : sessions.length === 1 ? `Session: ${sessions[0].label}`
+    : "";
+  if (handoffHint.textContent !== hint) handoffHint.textContent = hint;
+  handoffSession.disabled = sending || paused;
+  handoffSend.disabled = !tabReady || paused || sending || !(sessions.length === 1 || handoffSession.value);
+  handoffSend.textContent = sending ? "Sending…" : "Send current tab";
+}
+
+function showHandoffResult(message, error = false, deliveredTo) {
+  deliveredSessionKey = deliveredTo;
+  handoffResult.toggleAttribute("data-error", error);
+  handoffResult.textContent = message;
+}
+
+handoffSession.addEventListener("change", () => {
+  showHandoffResult("");
+  renderHandoff();
+});
+
+handoffSend.addEventListener("click", async () => {
+  const { sessions } = handoffState;
+  const destination = sessions.length === 1 ? sessions[0] : sessions.find(({ key }) => key === handoffSession.value);
+  if (!destination || sending) return;
+  sending = true;
+  showHandoffResult("");
+  renderHandoff();
+  try {
+    const result = await browser.runtime.sendMessage({ type: "handoffCurrentTab", sessionKey: destination.key, tabId: handoffTab.id });
+    if (!result?.ok) throw new Error(result?.error || "Could not send this tab. Reopen the popup and try again.");
+    showHandoffResult(`Tab sent to ${destination.label}.`, false, destination.key);
+  } catch (e) {
+    showHandoffResult(String(e?.message || e), true);
+  } finally {
+    sending = false;
+    renderHandoff();
+  }
+});
 
 function renderTabs(tabs = []) {
   tabs = tabs.filter((t) => !t.url || !t.url.startsWith("moz-extension://"));
@@ -218,6 +300,8 @@ async function refreshState() {
     const state = await browser.runtime.sendMessage({ type: "state" });
     if (state) {
       renderStatus(state);
+      handoffState = state;
+      renderHandoff();
       renderTabs(state.agentTabs);
       renderActivity(state.activity);
     }

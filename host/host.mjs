@@ -85,7 +85,16 @@ function sendToExtension(msg) {
 }
 
 const pending = new Map();
-const clients = new Set();
+const clients = new Map();
+let clientSeq = 0;
+
+function broadcastClients() {
+  const sessions = [];
+  for (const { id, label } of clients.values()) {
+    if (label) sessions.push({ id, label });
+  }
+  sendToExtension({ type: "clients", count: clients.size, sessions });
+}
 let seq = 0;
 
 let extensionBrowserSession = null;
@@ -138,7 +147,16 @@ process.stdin.on("data", (chunk) => {
         extensionBrowserSession = String(msg.browserSession);
         writeMetadata();
       }
-      sendToExtension({ type: "clients", count: clients.size });
+      broadcastClients();
+      continue;
+    }
+    if (msg.type === "tabHandoff") {
+      const target = clients.get(msg.clientId);
+      if (target?.label && !target.socket.destroyed) {
+        target.socket.write(`${JSON.stringify({ type: "tabHandoff", handoffId: msg.handoffId, tab: msg.tab })}\n`);
+      } else {
+        sendToExtension({ type: "tabHandoffResult", handoffId: msg.handoffId, clientId: msg.clientId, ok: false });
+      }
       continue;
     }
     if (msg.type !== "response") continue;
@@ -156,8 +174,9 @@ const MAX_LINE_BUFFER = 64 * 1024 * 1024; // 64 MB
 const MAX_NATIVE_MSG_SIZE = 1_000_000; // 1 MB limit for Firefox native messaging
 
 const server = net.createServer((socket) => {
-  clients.add(socket);
-  sendToExtension({ type: "clients", count: clients.size });
+  const client = { id: ++clientSeq, label: null, socket };
+  clients.set(client.id, client);
+  broadcastClients();
   socket.setEncoding("utf8");
   let linebuf = "";
   socket.on("data", (data) => {
@@ -180,9 +199,25 @@ const server = net.createServer((socket) => {
       } catch {
         continue;
       }
+      if (req?.type === "tabHandoffResult") {
+        if (client.label && Number.isSafeInteger(req.handoffId)) {
+          sendToExtension({ type: "tabHandoffResult", handoffId: req.handoffId, clientId: client.id, ok: req.ok === true });
+        }
+        continue;
+      }
+      if (req?.method === "registerSession") {
+        const label = typeof req.params?.label === "string" && req.params.label.trim().slice(0, 160);
+        const ok = !!label;
+        if (ok) {
+          client.label = label;
+          broadcastClients();
+        }
+        socket.write(`${JSON.stringify({ id: req.id, ok, error: ok ? undefined : "Missing session label" })}\n`);
+        continue;
+      }
 
       // V5: Check request size before forwarding to extension
-      const extMsg = { type: "request", id: 0, method: req.method, params: req.params ?? {} };
+      const extMsg = { type: "request", id: 0, clientId: client.id, method: req.method, params: req.params ?? {} };
       const serialized = JSON.stringify(extMsg);
       const byteLen = Buffer.byteLength(serialized, "utf8");
 
@@ -205,9 +240,9 @@ const server = net.createServer((socket) => {
     }
   });
   socket.on("close", () => {
-    clients.delete(socket);
+    clients.delete(client.id);
     for (const [id, p] of pending) if (p.socket === socket) pending.delete(id);
-    sendToExtension({ type: "clients", count: clients.size });
+    broadcastClients();
   });
   socket.on("error", () => {});
 });

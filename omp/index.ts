@@ -1,7 +1,9 @@
-import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { FirefoxBridge, getSocketDir } from "./client.ts";
+import { SnapshotHistory } from "./snapshot-diff.mjs";
+import { findMatchingTab, TabSelection } from "./tab-target.mjs";
 import { checkHostStatus, installHost, uninstallHost } from "../scripts/install-host.mjs";
 
 interface TabInfo {
@@ -20,7 +22,7 @@ interface TabInfo {
 interface PingResult {
   version: string;
   paused: boolean;
-  browserSession?: string;
+  tabHandoff?: boolean;
   exactWait?: boolean;
   userAgent?: string;
 }
@@ -28,6 +30,7 @@ interface PingResult {
 interface Snapshot {
   title: string;
   url: string;
+  documentId?: string;
   text: string;
   offset: number;
   total: number;
@@ -47,7 +50,7 @@ interface Screenshot {
   rect: { width: number; height: number } | null;
 }
 
-const TOOL_NAMES = ["firefox_tabs", "firefox_navigate", "firefox_snapshot", "firefox_act", "firefox_eval", "firefox_screenshot"];
+const TOOL_NAMES = ["firefox_tabs", "firefox_navigate", "firefox_snapshot", "firefox_act", "firefox_eval", "firefox_screenshot", "firefox_download", "firefox_extract"];
 const MAX_OUTPUT = 40_000;
 const STATUS_KEY = "firefox";
 // Firefox caps host→extension messages at 1 MB, so uploads travel in chunks. A multiple of 3 bytes keeps base64 chunks concatenable.
@@ -89,10 +92,13 @@ function sanitizeText(str: string): string {
 
 export default function firefoxExtension(pi: ExtensionAPI) {
   const z = pi.zod;
+  const history = new SnapshotHistory();
   let bridge: FirefoxBridge | null = null;
-  let enabled = false;
-  let currentTab: number | undefined;
-  let activeBrowserSession: string | undefined;
+  let session: { ctx: ExtensionContext; ready: boolean } | undefined;
+  let connecting: Promise<FirefoxBridge> | undefined;
+  let reconnectTimer: NodeJS.Timeout | undefined;
+  const selection = new TabSelection();
+  let browserInfo: PingResult | undefined;
   // Tabs the add-on reports as agent-owned. Reading any other tab (the user's own) needs exec approval.
   const agentTabs = new Set<number>();
   function noteTab(t: TabInfo): TabInfo {
@@ -101,32 +107,101 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     return t;
   }
   function readIfAgentTab(id: number | undefined): "read" | "exec" {
-    return id !== undefined && agentTabs.has(id) ? "read" : "exec";
+    return bridge && !bridge.closed && id !== undefined && agentTabs.has(id) ? "read" : "exec";
   }
 
   let supportsExactWait = false;
+  function clearSelection() {
+    selection.replace(undefined);
+    browserInfo = undefined;
+    supportsExactWait = false;
+    agentTabs.clear();
+    history.clear();
+  }
+
+  function disconnect() {
+    session = undefined;
+    connecting = undefined;
+    clearTimeout(reconnectTimer);
+    reconnectTimer = undefined;
+    const old = bridge;
+    bridge = null;
+    old?.close();
+    clearSelection();
+  }
+
+  function scheduleReconnect(active: NonNullable<typeof session>) {
+    if (session !== active || !active.ready || reconnectTimer) return;
+    active.ctx.ui.setStatus(STATUS_KEY, "firefox: reconnecting");
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = undefined;
+      if (session === active) getBridge().catch(() => scheduleReconnect(active));
+    }, 2000);
+    reconnectTimer.unref?.();
+  }
+
   async function getBridge(): Promise<FirefoxBridge> {
-    if (!enabled) throw new Error("Firefox control is off; the user enables it with /firefox on");
-    if (!bridge || bridge.closed) {
-      supportsExactWait = false;
-      agentTabs.clear();
-      currentTab = undefined;
-      bridge = await FirefoxBridge.connect();
+    const active = session;
+    if (!active) throw new Error("Firefox control is off; the user enables it with /firefox on");
+    if (connecting) return connecting;
+    if (bridge && !bridge.closed) return bridge;
+    const next = FirefoxBridge.connect({
+      onTabHandoff(b, id, title) {
+        if (bridge !== b || session !== active) return false;
+        selection.replace(id);
+        active.ctx.ui.notify(`Current Firefox tab: ${sanitizeText(title).slice(0, 100) || "Untitled"} (tab ${id}).`, "info");
+        return true;
+      },
+      onClose(b) {
+        if (bridge !== b) return;
+        bridge = null;
+        clearSelection();
+        scheduleReconnect(active);
+      },
+    }).then(async (b) => {
+      if (session !== active) {
+        b.close();
+        throw new Error("Firefox control was turned off");
+      }
+      bridge = b;
       try {
-        const ping = await bridge.call<PingResult>("ping", {}, { timeoutMs: 3000 });
-        activeBrowserSession = ping.browserSession;
-        supportsExactWait = ping.exactWait === true;
-      } catch {}
-    }
-    return bridge;
+        const info = await b.call<PingResult>("ping", {}, { timeoutMs: 3000 });
+        if (info.tabHandoff) {
+          const project = path.basename(active.ctx.cwd) || active.ctx.cwd;
+          const manager = active.ctx.sessionManager as { getSessionName?(): string | undefined } | undefined;
+          const name = sanitizeText(manager?.getSessionName?.() || "").slice(0, 100);
+          const label = `${name ? `${name} — ` : ""}${sanitizeText(project).slice(0, 40)} (PID ${process.pid})`;
+          await b.call("registerSession", { label }, { timeoutMs: 3000 });
+        }
+        if (bridge !== b || b.closed) throw new Error("Firefox bridge disconnected while connecting");
+        browserInfo = info;
+        supportsExactWait = info.exactWait === true;
+        clearTimeout(reconnectTimer);
+        reconnectTimer = undefined;
+        active.ctx.ui.setStatus(STATUS_KEY, info.paused ? "firefox: paused" : "firefox: on");
+        return b;
+      } catch (e) {
+        b.close();
+        throw e;
+      }
+    }).finally(() => {
+      if (connecting === next) connecting = undefined;
+    });
+    connecting = next;
+    return next;
   }
 
   async function rpc<T>(method: string, params: Record<string, unknown>, signal?: AbortSignal, timeoutMs?: number): Promise<T> {
+    if (params.tabId !== undefined && session && (!bridge || bridge.closed)) {
+      throw new Error("Firefox disconnected. List tabs again before using a tab ID.");
+    }
     const b = await getBridge();
     try {
-      return await b.call<T>(method, params, { signal, timeoutMs });
+      const result = await b.call<T>(method, params, { signal, timeoutMs });
+      if (bridge !== b || b.closed) throw new Error("Firefox disconnected during the request");
+      return result;
     } catch (e) {
-      if (params.tabId === currentTab && /No tab with id|Invalid tab ID/i.test(String(e))) currentTab = undefined;
+      if (params.tabId === selection.current && /No tab with id|Invalid tab ID/i.test(String(e))) selection.replace(undefined);
       throw e;
     }
   }
@@ -162,9 +237,9 @@ export default function firefoxExtension(pi: ExtensionAPI) {
   }
 
   function requireTab(tabId: number | undefined): number {
-    const id = tabId ?? currentTab;
+    const id = tabId ?? selection.current;
     if (id === undefined) {
-      throw new Error('No current tab. Use firefox_navigate with a url (opens an agent tab) or firefox_tabs {action:"select", tabId}.');
+      throw new Error('No current tab. Send it from the browser popup, use firefox_tabs {action:"select", tabId}, or use firefox_navigate with a URL to open an agent tab.');
     }
     return id;
   }
@@ -174,19 +249,9 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     return { content: [{ type: "text" as const, text: clipped }], details };
   }
 
-  function findMatchingTab(tabs: TabInfo[], target: string): TabInfo | undefined {
-    const query = target.toLowerCase().trim();
-    if (!query) return undefined;
-    return tabs.find((t) => {
-      const url = (t.url || "").toLowerCase();
-      const title = (t.title || "").toLowerCase();
-      return url.includes(query) || title.includes(query);
-    });
-  }
-
   function tabLine(t: TabInfo): string {
     const marks = [
-      t.id === currentTab ? "*" : " ",
+      t.id === selection.current ? "*" : " ",
       t.agent ? "agent" : "",
       t.active ? "visible" : "",
       t.pinned ? "pinned" : "",
@@ -197,36 +262,31 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     return `${marks} tab ${t.id} (win ${t.windowId}) ${JSON.stringify(cleanTitle)} ${cleanUrl}`;
   }
 
-  function formatSnapshot(s: Snapshot, tabId: number): string {
+  function formatSnapshot(s: Snapshot, tabId: number, body = s.text): string {
     const range = s.nextOffset === null && s.offset === 0 ? `${s.total} chars` : `chars ${s.offset}-${s.offset + s.text.length} of ${s.total}`;
     const more = s.nextOffset === null ? "" : `; more with offset=${s.nextOffset}`;
     const scroll = `scrollY ${s.scroll.y}/${s.scroll.height}, viewport ${s.scroll.viewport}`;
     const cleanTitle = sanitizeText(s.title || "");
     const cleanUrl = sanitizeText(s.url || "");
-    return `# ${cleanTitle}\n${cleanUrl}\n(tab ${tabId}; ${range}${more}; ${s.refs} refs; ${scroll})\n\n${s.text}`;
+    return `# ${cleanTitle}\n${cleanUrl}\n(tab ${tabId}; ${range}${more}; ${s.refs} refs; ${scroll})\n\n${body}`;
   }
 
-  async function setEnabled(on: boolean, ctx: { ui: { setStatus(key: string, text: string | undefined): void } }): Promise<string> {
+  async function setEnabled(on: boolean, ctx: ExtensionContext): Promise<string> {
     const active = await pi.getActiveTools();
     if (on) {
-      enabled = true;
-      let info: PingResult;
+      const activeSession = session ??= { ctx, ready: false };
       try {
-        info = await rpc<PingResult>("ping", {}, undefined, 5000);
-        activeBrowserSession = info.browserSession;
+        await getBridge();
+        await pi.setActiveTools([...new Set([...active, ...TOOL_NAMES])]);
+        if (session !== activeSession || !browserInfo) throw new Error("Firefox disconnected while enabling control");
+        activeSession.ready = true;
+        return `Firefox control on (add-on ${browserInfo.version}${browserInfo.paused ? ", paused from toolbar" : ""}).`;
       } catch (e) {
-        enabled = false;
+        if (session === activeSession && !activeSession.ready) disconnect();
         throw e;
       }
-      await pi.setActiveTools([...new Set([...active, ...TOOL_NAMES])]);
-      ctx.ui.setStatus(STATUS_KEY, info.paused ? "firefox: paused" : "firefox: on");
-      return `Firefox control on (add-on ${info.version}${info.paused ? ", paused from toolbar" : ""}).`;
     }
-    enabled = false;
-    bridge?.close();
-    bridge = null;
-    currentTab = undefined;
-    agentTabs.clear();
+    disconnect();
     await pi.setActiveTools(active.filter((n) => !TOOL_NAMES.includes(n)));
     ctx.ui.setStatus(STATUS_KEY, undefined);
     return "Firefox control off.";
@@ -264,7 +324,7 @@ export default function firefoxExtension(pi: ExtensionAPI) {
         }
 
         if (arg === "uninstall") {
-          if (enabled) await setEnabled(false, ctx);
+          if (session) await setEnabled(false, ctx);
           const res = await uninstallHost();
           ctx.ui.notify(
             `Native messaging host uninstalled:\n` +
@@ -283,9 +343,9 @@ export default function firefoxExtension(pi: ExtensionAPI) {
             : status.stale
               ? `installed but outdated (${status.reason})`
               : `ready (v${status.version})`;
-          const tabDesc = currentTab !== undefined ? `, current tab ${currentTab}` : "";
+          const tabDesc = selection.current !== undefined ? `, current tab ${selection.current}` : "";
           ctx.ui.notify(
-            `Firefox control ${enabled ? "ON" : "OFF"}${tabDesc}.\nHost: ${hostDesc}.\nBridge dir: ${getSocketDir()}`,
+            `Firefox control ${session ? "ON" : "OFF"}${tabDesc}.\nHost: ${hostDesc}.\nBridge dir: ${getSocketDir()}`,
             "info",
           );
           return;
@@ -303,7 +363,7 @@ export default function firefoxExtension(pi: ExtensionAPI) {
         }
 
         if (!arg) {
-          const next = !enabled;
+          const next = !session;
           if (next) await ensureHostInstalled(ctx);
           ctx.ui.notify(await setEnabled(next, ctx), "info");
           return;
@@ -327,11 +387,10 @@ export default function firefoxExtension(pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", async () => {
-    bridge?.close();
-    bridge = null;
+    disconnect();
   });
 
-  const tabId = z.number().int().optional().describe("Target tab id; defaults to the current agent tab");
+  const tabId = z.number().int().optional().describe("Target tab id; defaults to the current tab, including one sent from the browser popup");
 
   pi.registerTool({
     name: "firefox_tabs",
@@ -339,7 +398,7 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     description:
       "List or manage tabs in the user's real Firefox (logged-in sessions). " +
       "list: all tabs (* = current, agent = opened by you). open: new background agent tab (grouped under 'omp'). " +
-      "select/activate/open: match existing tab by target URL or title substring. " +
+      "select/activate/open: match a unique existing tab by target URL or title substring. If multiple match, use an explicit tabId. " +
       "select: make tabId the current tab for other firefox_* tools without focusing it. activate: bring tab to front. close: close a tab. " +
       "Only select/act on the user's own tabs when they asked you to.",
     parameters: z.object({
@@ -355,58 +414,45 @@ export default function firefoxExtension(pi: ExtensionAPI) {
       return !a.action || a.action === "list" ? "read" : a.action === "select" ? readIfAgentTab(a.tabId) : "exec";
     },
     async execute(_id, params, signal) {
+      const revision = selection.revision;
       const action = params.action ?? "list";
       if (action === "list") {
         const tabs = await rpc<TabInfo[]>("tabs", { action }, signal);
         for (const t of tabs) noteTab(t);
         return text(tabs.map(tabLine).join("\n"), { count: tabs.length });
       }
-      if (action === "select") {
+      if (action === "select" || action === "activate") {
         let id = params.tabId;
         if (id === undefined && params.target) {
           const tabs = await rpc<TabInfo[]>("tabs", { action: "list" }, signal);
           for (const t of tabs) noteTab(t);
-          const matched = findMatchingTab(tabs, params.target);
+          const matched = findMatchingTab(tabs, params.target, tabLine);
           if (!matched) throw new Error(`No tab matches target ${JSON.stringify(params.target)}`);
           id = matched.id;
         }
         const targetId = requireTab(id);
-        const t = noteTab(await rpc<TabInfo>("tabs", { action: "info", tabId: targetId }, signal));
-        currentTab = targetId;
-        return text(`Current tab:\n${tabLine(t)}`);
-      }
-      if (action === "activate") {
-        let id = params.tabId;
-        if (id === undefined && params.target) {
-          const tabs = await rpc<TabInfo[]>("tabs", { action: "list" }, signal);
-          for (const t of tabs) noteTab(t);
-          const matched = findMatchingTab(tabs, params.target);
-          if (!matched) throw new Error(`No tab matches target ${JSON.stringify(params.target)}`);
-          id = matched.id;
-        }
-        const targetId = requireTab(id);
-        const t = noteTab(await rpc<TabInfo>("tabs", { action, tabId: targetId }, signal));
-        currentTab = targetId;
-        return text(tabLine(t));
+        const t = noteTab(await rpc<TabInfo>("tabs", { action: action === "select" ? "info" : action, tabId: targetId }, signal));
+        const selected = selection.setFromTool(targetId, revision);
+        return text(action === "select" ? `${selected ? "Current" : "Matched"} tab:\n${tabLine(t)}` : tabLine(t));
       }
       if (action === "close") {
-        const id = params.tabId ?? currentTab;
+        const id = params.tabId ?? selection.current;
         if (id === undefined) throw new Error("close needs tabId");
         await rpc("tabs", { action, tabId: id }, signal);
-        if (id === currentTab) currentTab = undefined;
+        if (id === selection.current) selection.replace(undefined);
         return text(`Closed tab ${id}`);
       }
       if (action === "open" && params.target) {
         const tabs = await rpc<TabInfo[]>("tabs", { action: "list" }, signal);
         for (const t of tabs) noteTab(t);
-        const matched = findMatchingTab(tabs, params.target);
+        const matched = findMatchingTab(tabs, params.target, tabLine);
         if (matched) {
-          currentTab = matched.id;
-          return text(`Borrowed existing tab matching ${JSON.stringify(params.target)}:\n${tabLine(matched)}`);
+          const selected = selection.setFromTool(matched.id, revision);
+          return text(`${selected ? "Borrowed" : "Matched"} existing tab matching ${JSON.stringify(params.target)}:\n${tabLine(matched)}`);
         }
       }
       const t = noteTab(await rpc<TabInfo>("tabs", { action, tabId: params.tabId, url: params.url, active: params.active }, signal));
-      currentTab = t.id;
+      selection.setFromTool(t.id, revision);
       return text(tabLine(t));
     },
   });
@@ -416,7 +462,7 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     label: "Firefox Navigate",
     description:
       "Navigate in the user's Firefox and (by default) return a page snapshot. With no current tab, or newTab:true, opens a background agent tab. " +
-      "Pass target to borrow an existing tab by URL/title substring. Never navigate a tab the user is reading unless they asked.",
+      "Pass target to borrow a unique existing tab by URL/title substring or use tabId to disambiguate. Never navigate a tab the user is reading unless they asked.",
     parameters: z.object({
       url: z.string().optional().describe("URL to load"),
       action: z.enum(["back", "forward", "reload"]).optional().describe("Instead of url"),
@@ -430,15 +476,15 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     defaultInactive: true,
     approval: "exec",
     async execute(_id, params, signal) {
+      const revision = selection.revision;
       if (!params.url && !params.action && !params.target) throw new Error("Pass url, action, or target");
       const timeoutMs = params.timeoutMs ?? 20_000;
       let tab: TabInfo;
       if (params.target && params.tabId === undefined) {
         const tabs = await rpc<TabInfo[]>("tabs", { action: "list" }, signal);
         for (const t of tabs) noteTab(t);
-        const matched = findMatchingTab(tabs, params.target);
+        const matched = findMatchingTab(tabs, params.target, tabLine);
         if (matched) {
-          currentTab = matched.id;
           if (params.url || params.action) {
             tab = noteTab(await rpc<TabInfo>("navigate", { tabId: matched.id, url: params.url, action: params.action, timeoutMs }, signal, timeoutMs + 5000));
           } else {
@@ -446,18 +492,16 @@ export default function firefoxExtension(pi: ExtensionAPI) {
           }
         } else if (params.url) {
           tab = noteTab(await rpc<TabInfo>("tabs", { action: "open", url: params.url, timeoutMs }, signal, timeoutMs + 5000));
-          currentTab = tab.id;
         } else {
           throw new Error(`No tab matches target ${JSON.stringify(params.target)}`);
         }
-      } else if (params.url && (params.newTab || (params.tabId ?? currentTab) === undefined)) {
+      } else if (params.url && (params.newTab || (params.tabId ?? selection.current) === undefined)) {
         tab = noteTab(await rpc<TabInfo>("tabs", { action: "open", url: params.url, timeoutMs }, signal, timeoutMs + 5000));
-        currentTab = tab.id;
       } else {
         const id = requireTab(params.tabId);
         tab = noteTab(await rpc<TabInfo>("navigate", { tabId: id, url: params.url, action: params.action, timeoutMs }, signal, timeoutMs + 5000));
-        currentTab = id;
       }
+      selection.setFromTool(tab.id, revision);
       const head = tab.loaded === false ? `(load not complete after ${timeoutMs}ms)\n` : "";
       if (params.snapshot === false) return text(`${head}${tabLine(tab)}`, { tabId: tab.id });
       const snap = await rpc<Snapshot>("snapshot", { tabId: tab.id, maxChars: params.maxChars ?? 10_000 }, signal);
@@ -480,21 +524,26 @@ export default function firefoxExtension(pi: ExtensionAPI) {
       frameSelector: z.string().optional().describe("CSS selector of an iframe to read within (e.g. '#my-iframe')"),
       maxChars: z.number().int().optional().describe("Default 10000"),
       offset: z.number().int().optional().describe("Character offset for paging"),
+      diff: z.boolean().optional().describe("Only changes since the last snapshot of the same tab, document, scope and character window; first call returns a baseline"),
     }),
     defaultInactive: true,
     approval: (args: unknown) => {
       const a = args as { tabId?: number } | undefined;
-      return readIfAgentTab(a?.tabId ?? currentTab);
+      // The popup can change an implicit target after approval.
+      return readIfAgentTab(a?.tabId);
     },
     async execute(_id, params, signal) {
+      const revision = selection.revision;
       const id = requireTab(params.tabId);
       const snap = await rpc<Snapshot>(
         "snapshot",
         { tabId: id, mode: params.mode, scope: params.scope, selector: params.selector, frameSelector: params.frameSelector, maxChars: params.maxChars ?? 10_000, offset: params.offset ?? 0 },
         signal,
       );
-      currentTab = id;
-      return text(formatSnapshot(snap, id), { tabId: id, url: snap.url });
+      selection.setFromTool(id, revision);
+      const key = JSON.stringify([id, params.mode ?? "page", params.scope ?? "page", params.selector, params.frameSelector, snap.offset, params.maxChars ?? 10_000]);
+      const changes = history.observe(key, snap, params.diff === true);
+      return text(formatSnapshot(snap, id, changes), { tabId: id, url: snap.url });
     },
   });
 
@@ -535,6 +584,7 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     defaultInactive: true,
     approval: "exec",
     async execute(_id, params, signal, _onUpdate, ctx) {
+      const revision = selection.revision;
       const id = requireTab(params.tabId);
       if (params.steps.some(step => step.exactText !== undefined || step.exactValue !== undefined)) {
         await getBridge();
@@ -546,7 +596,7 @@ export default function firefoxExtension(pi: ExtensionAPI) {
       }
       const waitBudget = params.steps.reduce((sum, s) => sum + (s.timeoutMs ?? 10_000) + 15_000, 0);
       const res = await rpc<ActResult>("act", { tabId: id, steps }, signal, waitBudget + 10_000);
-      currentTab = id;
+      selection.setFromTool(id, revision);
       const lines = res.steps.map((s, i) => `${i + 1}. ${s}`);
       if (res.error) lines.push(`✗ ${res.error}`);
       let body = lines.join("\n");
@@ -560,6 +610,42 @@ export default function firefoxExtension(pi: ExtensionAPI) {
         if (res.error) body += "\n(take a new snapshot if refs went stale)";
       }
       return text(body, { tabId: id, error: res.error ?? null });
+    },
+  });
+
+  pi.registerTool({
+    name: "firefox_download",
+    label: "Firefox Download",
+    description:
+      "Click a download link in Firefox and confirm the resulting browser download. Returns its local path, size and status; never selects a download by timing alone. " +
+      "Provide expectedUrl for a button or a link whose download URL differs from its href. Downloads Firefox cannot attribute are not confirmed.",
+    parameters: z.object({
+      tabId,
+      ref: z.number().int().optional().describe("Snapshot reference for the link or button"),
+      selector: z.string().optional().describe("CSS selector for the link or button"),
+      frameSelector: z.string().optional().describe("CSS selector of an iframe containing the target"),
+      expectedUrl: z.string().optional().describe("Exact download URL when it cannot be inferred from the link"),
+      timeoutMs: z.number().int().min(1000).max(300000).optional().describe("Maximum wait in milliseconds (default 30000)"),
+    }),
+    defaultInactive: true,
+    approval: "exec",
+    async execute(_id, params, signal) {
+      const revision = selection.revision;
+      const id = requireTab(params.tabId);
+      const timeoutMs = params.timeoutMs ?? 30_000;
+      const result = await rpc<{
+        id: number;
+        status: "complete" | "interrupted";
+        path: string | null;
+        size: number | null;
+        bytesReceived: number;
+        error: string | null;
+      }>("download", { ...params, tabId: id, timeoutMs }, signal, timeoutMs + 5000);
+      selection.setFromTool(id, revision);
+      const localPath = result.path === null ? "" : `: ${JSON.stringify(result.path)}`;
+      const size = result.size === null ? `, ${result.bytesReceived} bytes received` : `, ${result.size} bytes`;
+      const error = result.error === null ? "" : ` (${sanitizeText(result.error)})`;
+      return text(`Download ${result.id} ${result.status}${localPath}${size}${error}`, { tabId: id, ...result });
     },
   });
 
@@ -582,12 +668,44 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     defaultInactive: true,
     approval: "exec",
     async execute(_id, params, signal) {
+      const revision = selection.revision;
       const id = requireTab(params.tabId);
       const timeoutMs = params.timeoutMs ?? 15_000;
       const value = await rpc<unknown>("eval", { tabId: id, code: params.code, args: params.args ?? [], frameSelector: params.frameSelector, timeoutMs }, signal, timeoutMs + 5000);
-      currentTab = id;
+      selection.setFromTool(id, revision);
       const out = typeof value === "string" ? value : JSON.stringify(value, null, 1);
       return text(out ?? "undefined", { tabId: id });
+    },
+  });
+
+  pi.registerTool({
+    name: "firefox_extract",
+    label: "Firefox Extract",
+    description:
+      "Read structured data from a Firefox tab without page JavaScript. kind 'table' reads one HTML table, preserving header cells, empty cells, row groups, and spans in DOM order. " +
+      "kind 'items' reads matching list items or cards: fields maps names to CSS selectors queried within each item (missing fields are null). " +
+      "Follow nextOffset for more rows or items. A truncated row or item has clipped text or omitted cells.",
+    parameters: z.object({
+      tabId,
+      kind: z.enum(["table", "items"]),
+      selector: z.string().min(1).max(1000).describe("CSS selector for the table or for each repeated item"),
+      fields: z.record(z.string().min(1).max(32), z.string().min(1).max(1000)).optional().describe("For items: up to 16 field names mapped to CSS selectors within each item"),
+      frameSelector: z.string().min(1).max(1000).optional().describe("CSS selector of a same-origin iframe to read within"),
+      offset: z.number().int().min(0).optional().describe("Zero-based row or item offset"),
+      limit: z.number().int().min(1).max(100).optional().describe("Rows or items per page (default 25)"),
+      maxTextChars: z.number().int().min(1).max(256).optional().describe("Character limit per cell or field (default 160)"),
+    }),
+    defaultInactive: true,
+    approval: (args: unknown) => {
+      const a = args as { tabId?: number } | undefined;
+      return readIfAgentTab(a?.tabId);
+    },
+    async execute(_id, params, signal) {
+      const revision = selection.revision;
+      const id = requireTab(params.tabId);
+      const result = await rpc<{ nextOffset: number | null }>("extract", { ...params, tabId: id }, signal);
+      selection.setFromTool(id, revision);
+      return text(JSON.stringify(result), { tabId: id, nextOffset: result.nextOffset });
     },
   });
 
@@ -608,13 +726,14 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     defaultInactive: true,
     approval: (args: unknown) => {
       const a = args as { tabId?: number } | undefined;
-      return readIfAgentTab(a?.tabId ?? currentTab);
+      return readIfAgentTab(a?.tabId);
     },
     async execute(_id, params, signal) {
+      const revision = selection.revision;
       const id = requireTab(params.tabId);
       const format = params.format ?? "jpeg";
       const shot = await rpc<Screenshot>("screenshot", { tabId: id, fullPage: params.fullPage, ref: params.ref, selector: params.selector, frameSelector: params.frameSelector, format }, signal);
-      currentTab = id;
+      selection.setFromTool(id, revision);
       const comma = shot.dataUrl.indexOf(",");
       const mimeType = shot.dataUrl.slice(5, shot.dataUrl.indexOf(";"));
       const size = shot.rect ? ` ${Math.round(shot.rect.width)}x${Math.round(shot.rect.height)}` : " viewport";

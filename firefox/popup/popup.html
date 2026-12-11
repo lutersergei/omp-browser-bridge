@@ -37,6 +37,17 @@
         </div>
       </section>
 
+      <section class="panel-section handoff-section" id="handoff-section" aria-labelledby="handoff-title" hidden>
+        <h2 id="handoff-title">Send the current tab to OMP</h2>
+        <div id="handoff-destination" hidden>
+          <label for="handoff-session">OMP session</label>
+          <select id="handoff-session"></select>
+        </div>
+        <p id="handoff-hint" class="handoff-hint"></p>
+        <button type="button" id="handoff-send" class="handoff-send" disabled>Send current tab</button>
+        <p id="handoff-result" class="handoff-result" role="status"></p>
+      </section>
+
       <!-- Primary Control: Pause / Resume -->
       <section class="control-row">
         <div class="control-text">

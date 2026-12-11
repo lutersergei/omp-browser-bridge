@@ -22,6 +22,11 @@ interface Reply {
   error?: string;
 }
 
+interface BridgeEvents {
+  onTabHandoff?: (bridge: FirefoxBridge, tabId: number, title: string) => boolean;
+  onClose?: (bridge: FirefoxBridge) => void;
+}
+
 interface EndpointCandidate {
   endpoint: string;
   mtime: number;
@@ -105,20 +110,25 @@ export async function explainBridgeAbsence(hadCandidates: boolean): Promise<stri
 export class FirefoxBridge {
   readonly #socket: net.Socket;
   readonly #pending = new Map<number, Pending>();
+  readonly #events: BridgeEvents;
   #seq = 0;
   #buffer = "";
   closed = false;
 
-  private constructor(socket: net.Socket) {
+  private constructor(socket: net.Socket, events: BridgeEvents) {
     this.#socket = socket;
+    this.#events = events;
     socket.setEncoding("utf8");
     socket.on("data", (chunk: string) => this.#onData(chunk));
-    socket.on("close", () => this.#fail(new Error("Firefox bridge disconnected (Firefox closed or add-on reloaded)")));
+    socket.on("close", () => {
+      this.#fail(new Error("Firefox bridge disconnected (Firefox closed or add-on reloaded)"));
+      this.#events.onClose?.(this);
+    });
     socket.on("error", () => {});
   }
 
   /** Connects to the most recently started live host (one per running Firefox instance). */
-  static async connect(): Promise<FirefoxBridge> {
+  static async connect(events: BridgeEvents = {}): Promise<FirefoxBridge> {
     const socketDir = getSocketDir();
     // V4: Validate bridge dir first
     try {
@@ -225,7 +235,7 @@ export class FirefoxBridge {
       try {
         await promise;
         socket.removeListener("error", reject);
-        return new FirefoxBridge(socket);
+        return new FirefoxBridge(socket, events);
       } catch {
         socket.destroy();
         // Stale cleanup if process is confirmed dead
@@ -277,7 +287,7 @@ export class FirefoxBridge {
   }
 
   close(): void {
-    this.closed = true;
+    this.#fail(new Error("Firefox bridge is closed"));
     this.#socket.destroy();
   }
 
@@ -288,12 +298,20 @@ export class FirefoxBridge {
       const line = this.#buffer.slice(0, nl);
       this.#buffer = this.#buffer.slice(nl + 1);
       if (!line.trim()) continue;
-      let msg: Reply;
+      let msg: Reply & { type?: string; handoffId?: number; tab?: { id?: number; title?: string } };
       try {
         msg = JSON.parse(line);
       } catch {
         continue;
       }
+      if (msg?.type === "tabHandoff") {
+        const { handoffId, tab } = msg;
+        if (this.closed || !Number.isSafeInteger(handoffId) || typeof tab?.id !== "number" || !Number.isSafeInteger(tab.id)) continue;
+        const ok = this.#events.onTabHandoff?.(this, tab.id, typeof tab.title === "string" ? tab.title : "") ?? false;
+        this.#socket.write(`${JSON.stringify({ type: "tabHandoffResult", handoffId, ok })}\n`);
+        continue;
+      }
+      if (!msg) continue;
       const p = this.#pending.get(msg.id);
       if (!p) continue;
       if (msg.ok) p.resolve(msg.result);

@@ -34,18 +34,16 @@ pub fn extract_numeric_id(env: &Envelope) -> Option<u64> {
 /// Rewrites the "id" field in a client request to the host-assigned sequence ID.
 /// Returns the serialized bytes to send to Firefox and the original ID RawValue.
 pub fn rewrite_request_id(
-    body: &[u8],
+    mut env: Envelope,
     new_id: u64,
+    client_id: usize,
 ) -> Result<(Vec<u8>, Option<Box<RawValue>>), serde_json::Error> {
-    let mut env: Envelope = serde_json::from_slice(body)?;
     let orig_id = env.remove("id");
     let new_id_raw = RawValue::from_string(new_id.to_string())?;
     env.insert("id".to_string(), new_id_raw);
     
-    // Ensure "type": "request" is present as expected by extension
-    if !env.contains_key("type") {
-        env.insert("type".to_string(), RawValue::from_string("\"request\"".to_string())?);
-    }
+    env.insert("type".to_string(), RawValue::from_string("\"request\"".to_string())?);
+    env.insert("clientId".to_string(), RawValue::from_string(client_id.to_string())?);
     
     // Ensure "params" is present (defaulting to {})
     if !env.contains_key("params") {
@@ -71,10 +69,6 @@ pub fn restore_response_id(
     Ok(bytes)
 }
 
-/// Constructs a client-count broadcast message for the extension.
-pub fn make_clients_broadcast(count: usize) -> Vec<u8> {
-    format!(r#"{{"type":"clients","count":{}}}"#, count).into_bytes()
-}
 
 /// Constructs an oversize error response line for the client.
 pub fn make_oversize_error(orig_id: Option<&RawValue>, byte_len: usize) -> Vec<u8> {
@@ -117,14 +111,16 @@ mod tests {
 
     #[test]
     fn test_rewrite_and_restore_request_id() {
-        let client_req = br#"{"id":100,"method":"tabs","params":{"action":"list"}}"#;
-        let (ext_msg, stashed_id) = rewrite_request_id(client_req, 1).expect("rewrite succeeds");
+        let client_req = br#"{"id":100,"clientId":999,"method":"tabs","params":{"action":"list"}}"#;
+        let (ext_msg, stashed_id) =
+            rewrite_request_id(serde_json::from_slice(client_req).unwrap(), 1, 21).expect("rewrite succeeds");
 
         assert!(stashed_id.is_some());
         assert_eq!(stashed_id.unwrap().get(), "100");
 
         let parsed: serde_json::Value = serde_json::from_slice(&ext_msg).unwrap();
         assert_eq!(parsed["id"], 1);
+        assert_eq!(parsed["clientId"], 21);
         assert_eq!(parsed["type"], "request");
         assert_eq!(parsed["method"], "tabs");
 

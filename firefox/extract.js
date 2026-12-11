@@ -1,0 +1,117 @@
+// Loaded on the first extraction for a document, in the content-script isolated world.
+(() => {
+  if (typeof window.__ompExtract === "function") return;
+
+  const PAGE_CHARS = 30_000;
+
+  function selector(value, label) {
+    if (typeof value !== "string" || !value.trim() || value.length > 1000) {
+      throw new Error(`${label} must be a non-empty CSS selector (at most 1000 characters)`);
+    }
+    return value;
+  }
+
+  function integer(value, name, min, max) {
+    if (!Number.isSafeInteger(value) || value < min || value > max) {
+      throw new Error(`${name} must be an integer from ${min} to ${max}`);
+    }
+  }
+
+  function extract({ kind, selector: target, fields, frameSelector, offset = 0, limit = 25, maxTextChars = 160 } = {}) {
+    selector(target, "selector");
+    integer(offset, "offset", 0, Number.MAX_SAFE_INTEGER);
+    integer(limit, "limit", 1, 100);
+    integer(maxTextChars, "maxTextChars", 1, 256);
+
+    let root = document;
+    if (frameSelector !== undefined) {
+      const frame = document.querySelector(selector(frameSelector, "frameSelector"));
+      if (!frame) throw new Error(`No frame matches frameSelector ${frameSelector}`);
+      root = frame.contentDocument;
+      if (!root) throw new Error(`Cannot access frame document for ${frameSelector} (cross-origin or sandboxed)`);
+    }
+
+    let truncated = false;
+    function clip(value) {
+      if (value.length > maxTextChars) {
+        truncated = true;
+        return `${value.slice(0, maxTextChars - 1)}…`;
+      }
+      return value;
+    }
+    function readText(node) {
+      return clip((node.innerText ?? node.textContent ?? "").replace(/\s+/g, " ").trim());
+    }
+    function page(nodes, key, read) {
+      const records = [];
+      let remaining = PAGE_CHARS;
+      const end = Math.min(nodes.length, offset + limit);
+      for (let i = offset; i < end; i++) {
+        truncated = false;
+        const record = read(nodes[i], i);
+        const size = JSON.stringify(record).length + 1;
+        if (size > remaining) break;
+        remaining -= size;
+        records.push(record);
+      }
+      const next = offset + records.length;
+      return { kind, offset, total: nodes.length, nextOffset: next < nodes.length ? next : null, [key]: records };
+    }
+
+    if (kind === "table") {
+      if (fields !== undefined) throw new Error("fields is only supported for kind items");
+      const table = root.querySelector(target);
+      if (!table || table.localName !== "table" || !table.rows) {
+        throw new Error(`Selector ${target} must match an HTML table`);
+      }
+      return page(table.rows, "rows", (row, index) => {
+        const cells = [];
+        let remaining = PAGE_CHARS - 256;
+        for (const cell of row.cells) {
+          const parsed = {
+            text: readText(cell),
+            header: cell.localName === "th",
+            rowSpan: cell.rowSpan,
+            colSpan: cell.colSpan,
+          };
+          for (const name of ["id", "scope", "headers"]) {
+            const value = cell.getAttribute(name);
+            if (value !== null) parsed[name] = clip(value);
+          }
+          remaining -= JSON.stringify(parsed).length + 1;
+          if (remaining < 0) {
+            truncated = true;
+            break;
+          }
+          cells.push(parsed);
+        }
+        // Cell array order is DOM order, not a flattened grid. In particular rowSpan: 0 spans the remaining row group.
+        return { index, section: row.parentElement.localName, sectionRow: row.sectionRowIndex, cellCount: row.cells.length, cells, truncated };
+      });
+    }
+
+    if (kind === "items") {
+      if (!fields || typeof fields !== "object" || Array.isArray(fields)) throw new Error("items requires fields as a name-to-selector object");
+      const entries = Object.entries(fields);
+      if (entries.length < 1 || entries.length > 16) throw new Error("items requires 1 to 16 fields");
+      const probe = root.createElement("div");
+      for (const [name, field] of entries) {
+        if (!name.trim() || name.length > 32) throw new Error("Field names must contain 1 to 32 characters");
+        probe.querySelector(selector(field, `Field ${name}`));
+      }
+      return page(root.querySelectorAll(target), "items", (item, index) => {
+        const values = Object.create(null);
+        for (const [name, field] of entries) {
+          const match = item.querySelector(field);
+          values[name] = match ? readText(match) : null;
+        }
+        return { index, fields: values, truncated };
+      });
+    }
+
+    throw new Error("kind must be table or items");
+  }
+
+  window.__ompExtract = extract;
+})();
+true;

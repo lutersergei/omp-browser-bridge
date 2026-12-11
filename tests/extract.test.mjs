@@ -1,0 +1,91 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+
+const content = readFileSync(new URL("../firefox/content.js", import.meta.url), "utf8");
+const extractor = readFileSync(new URL("../firefox/extract.js", import.meta.url), "utf8");
+
+function page(document) {
+  const window = {};
+  let onMessage;
+  const browser = { runtime: { id: "bridge", onMessage: { addListener: (listener) => { onMessage = listener; } } } };
+  const context = { window, document, browser };
+  runInNewContext(content, context);
+  return {
+    load: () => runInNewContext(extractor, context),
+    async extract(args) {
+      return JSON.parse(JSON.stringify(await onMessage({ op: "extract", args }, { id: "bridge" })));
+    },
+  };
+}
+
+function cell(text, { header = false, rowSpan = 1, colSpan = 1, ...attributes } = {}) {
+  return { localName: header ? "th" : "td", innerText: text, rowSpan, colSpan, getAttribute: name => attributes[name] ?? null };
+}
+
+function row(section, sectionRowIndex, ...cells) {
+  return { parentElement: { localName: section }, sectionRowIndex, cells };
+}
+
+test("table extraction preserves native spans, header associations, row groups and intentional empty cells across pages", async () => {
+  const table = { localName: "table", rows: [
+    row("thead", 0, cell("  Region\n sales ", { header: true, colSpan: 2, id: "region", scope: "colgroup" })),
+    row("tbody", 0, cell("North", { header: true, rowSpan: 0, scope: "rowgroup" }), cell("", { headers: "region" })),
+    row("tbody", 1, cell("8")),
+  ] };
+  const doc = { querySelector: name => name === "#sales" ? table : null };
+  const p = page({ querySelector: name => name === "#inner" ? { contentDocument: doc } : { contentDocument: null } });
+  const request = { kind: "table", selector: "#sales", frameSelector: "#inner", limit: 1 };
+  assert.deepEqual(await p.extract(request), { ok: true, v: null });
+  p.load();
+  const first = await p.extract(request);
+  assert.equal(first.v.total, 3);
+  assert.equal(first.v.nextOffset, 1);
+  assert.deepEqual(first.v.rows[0], {
+    index: 0, section: "thead", sectionRow: 0, cellCount: 1, truncated: false,
+    cells: [{ text: "Region sales", header: true, rowSpan: 1, colSpan: 2, id: "region", scope: "colgroup" }],
+  });
+  const second = await p.extract({ ...request, offset: first.v.nextOffset, limit: 2 });
+  assert.equal(second.v.nextOffset, null);
+  assert.deepEqual(second.v.rows.map(({ section, sectionRow, cells }) => [section, sectionRow, cells]), [
+    ["tbody", 0, [
+      { text: "North", header: true, rowSpan: 0, colSpan: 1, scope: "rowgroup" },
+      { text: "", header: false, rowSpan: 1, colSpan: 1, headers: "region" },
+    ]],
+    ["tbody", 1, [{ text: "8", header: false, rowSpan: 1, colSpan: 1 }]],
+  ]);
+  assert.match((await p.extract({ ...request, frameSelector: "#foreign" })).e, /Cannot access frame/);
+});
+
+test("item fields are queried within each item; missing differs from empty", async () => {
+  const item = (values) => ({ querySelector: name => Object.hasOwn(values, name) ? { innerText: values[name] } : null });
+  const doc = {
+    querySelectorAll: name => name === ".card" ? [item({ ".title": " A ", ".price": "" }), item({ ".title": "B" })] : [],
+    querySelector: () => ({ innerText: "outside the card" }),
+    createElement: () => ({ querySelector: () => null }),
+  };
+  const p = page(doc);
+  p.load();
+  const result = await p.extract({ kind: "items", selector: ".card", fields: { title: ".title", price: ".price" } });
+  assert.deepEqual(result.v.items.map(item => item.fields), [{ title: "A", price: "" }, { title: "B", price: null }]);
+});
+
+test("wide rows and text are bounded without losing the next page", async () => {
+  const cells = Array.from({ length: 1_000 }, () => cell("x".repeat(500)));
+  const table = { localName: "table", rows: [row("tbody", 0, ...cells), row("tbody", 1, ...cells), row("tbody", 2, cell("ok"))] };
+  const p = page({ querySelector: () => table });
+  p.load();
+  const request = { kind: "table", selector: "table", limit: 100, maxTextChars: 20 };
+  const result = await p.extract(request);
+  assert.equal(result.v.rows[0].cellCount, 1000);
+  assert.equal(result.v.rows[0].cells[0].text, `${"x".repeat(19)}…`);
+  assert.equal(result.v.rows[0].truncated, true);
+  assert.ok(result.v.rows[0].cells.length < 1_000);
+  assert.ok(JSON.stringify(result.v).length < 31_000);
+  assert.equal(result.v.nextOffset, 1);
+  const next = await p.extract({ ...request, offset: result.v.nextOffset });
+  assert.equal(next.v.rows[1].cells[0].text, "ok");
+  assert.equal(next.v.nextOffset, null);
+  assert.match((await p.extract({ ...request, limit: 101 })).e, /limit must be an integer/);
+});

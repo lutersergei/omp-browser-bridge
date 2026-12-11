@@ -1,6 +1,7 @@
 use crate::platform::{remove_metadata, write_metadata_atomic};
 use crate::protocol::*;
 use serde_json::value::RawValue;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use tokio::sync::mpsc;
@@ -23,11 +24,16 @@ pub enum RouterCmd {
     Shutdown,
 }
 
+struct Client {
+    tx: mpsc::Sender<Vec<u8>>,
+    label: Option<String>,
+}
+
 pub struct Router {
     rx: mpsc::Receiver<RouterCmd>,
     stdout_tx: mpsc::Sender<Vec<u8>>,
     pending_requests: HashMap<u64, (ClientId, Option<Box<RawValue>>)>,
-    clients: HashMap<ClientId, mpsc::Sender<Vec<u8>>>,
+    clients: HashMap<ClientId, Client>,
     seq: u64,
     extension_browser_session: Option<String>,
     bridge_dir: PathBuf,
@@ -60,13 +66,13 @@ impl Router {
         while let Some(cmd) = self.rx.recv().await {
             match cmd {
                 RouterCmd::ClientConnected { client_id, tx } => {
-                    self.clients.insert(client_id, tx);
-                    let _ = self.stdout_tx.send(make_clients_broadcast(self.clients.len())).await;
+                    self.clients.insert(client_id, Client { tx, label: None });
+                    self.broadcast_clients().await;
                 }
                 RouterCmd::ClientDisconnected { client_id } => {
                     self.clients.remove(&client_id);
                     self.pending_requests.retain(|_, (cid, _)| *cid != client_id);
-                    let _ = self.stdout_tx.send(make_clients_broadcast(self.clients.len())).await;
+                    self.broadcast_clients().await;
                 }
                 RouterCmd::ClientMessage { client_id, line } => {
                     self.handle_client_message(client_id, &line).await;
@@ -83,16 +89,57 @@ impl Router {
         self.cleanup();
     }
 
+    async fn broadcast_clients(&self) {
+        let mut sessions: Vec<_> = self.clients.iter().filter_map(|(id, client)| {
+            client.label.as_ref().map(|label| (*id, label))
+        }).collect();
+        sessions.sort_unstable_by_key(|(id, _)| *id);
+        let sessions: Vec<_> = sessions.into_iter()
+            .map(|(id, label)| json!({ "id": id, "label": label }))
+            .collect();
+        let msg = json!({ "type": "clients", "count": self.clients.len(), "sessions": sessions });
+        let _ = self.stdout_tx.send(msg.to_string().into_bytes()).await;
+    }
+
+    async fn send_handoff_result(&self, handoff_id: u64, client_id: ClientId, ok: bool) {
+        let msg = json!({ "type": "tabHandoffResult", "handoffId": handoff_id, "clientId": client_id, "ok": ok });
+        let _ = self.stdout_tx.send(msg.to_string().into_bytes()).await;
+    }
+
     async fn handle_client_message(&mut self, client_id: ClientId, line: &[u8]) {
+        let Some(client) = self.clients.get_mut(&client_id) else { return };
         let env: Envelope = match serde_json::from_slice(line) {
             Ok(e) => e,
             Err(_) => return,
         };
+        if extract_type(&env).as_deref() == Some("tabHandoffResult") {
+            if client.label.is_some() {
+                if let Some(handoff_id) = env.get("handoffId").and_then(|v| v.get().parse().ok()) {
+                    self.send_handoff_result(handoff_id, client_id, env.get("ok").is_some_and(|v| v.get() == "true")).await;
+                }
+            }
+            return;
+        }
 
         let orig_id = env.get("id").map(|v| RawValue::from_string(v.get().to_string()).unwrap());
 
         if let Some(method) = extract_method(&env) {
-            if method == "ping" {
+            if method == "registerSession" {
+                let label = env.get("params")
+                    .and_then(|v| serde_json::from_str::<Value>(v.get()).ok())
+                    .and_then(|params| params["label"].as_str().map(|label| label.trim().chars().take(160).collect::<String>()))
+                    .filter(|label| !label.is_empty());
+                if let Some(label) = label {
+                    client.label = Some(label);
+                    self.broadcast_clients().await;
+                    let id = orig_id.as_deref().map(RawValue::get).unwrap_or("null");
+                    self.send_to_client(client_id, format!("{{\"id\":{id},\"ok\":true}}\n").into_bytes());
+                } else {
+                    self.send_to_client(client_id, make_error_response(orig_id.as_deref(), "Missing session label"));
+                }
+                return;
+            }
+            if method == "ping" && !env.contains_key("params") {
                 let resp = make_ping_response(
                     orig_id.as_deref(),
                     self.pid,
@@ -106,7 +153,7 @@ impl Router {
         self.seq += 1;
         let new_id = self.seq;
 
-        let (ext_msg, stashed_id) = match rewrite_request_id(line, new_id) {
+        let (ext_msg, stashed_id) = match rewrite_request_id(env, new_id, client_id) {
             Ok(res) => res,
             Err(e) => {
                 let err_resp = make_error_response(orig_id.as_deref(), &format!("Failed to frame request: {}", e));
@@ -144,9 +191,23 @@ impl Router {
                         );
                     }
                 }
-                let _ = self.stdout_tx.send(make_clients_broadcast(self.clients.len())).await;
+                self.broadcast_clients().await;
                 return;
             }
+            if msg_type == "tabHandoff" {
+                let Some(handoff_id) = env.get("handoffId").and_then(|v| v.get().parse().ok()) else { return };
+                let Some(client_id) = env.get("clientId").and_then(|v| v.get().parse().ok()) else { return };
+                if self.clients.get(&client_id).is_some_and(|client| client.label.is_some()) {
+                    let msg = json!({ "type": "tabHandoff", "handoffId": handoff_id, "tab": env.get("tab") });
+                    if self.send_to_client(client_id, format!("{msg}\n").into_bytes()) {
+                        return;
+                    }
+                    self.broadcast_clients().await;
+                }
+                self.send_handoff_result(handoff_id, client_id, false).await;
+                return;
+            }
+            if msg_type != "response" { return; }
         }
 
         if let Some(id) = extract_numeric_id(&env) {
@@ -158,14 +219,15 @@ impl Router {
         }
     }
 
-    fn send_to_client(&mut self, client_id: ClientId, msg: Vec<u8>) {
-        if let Some(tx) = self.clients.get(&client_id) {
-            // Non-blocking try_send prevents head-of-line blocking from a slow or hung client
-            if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(msg) {
-                eprintln!("omp-firefox-host: client {} channel full, disconnecting", client_id);
-                self.clients.remove(&client_id);
-            }
+    fn send_to_client(&mut self, client_id: ClientId, msg: Vec<u8>) -> bool {
+        let Some(client) = self.clients.get(&client_id) else { return false };
+        // A slow client must not block requests to other sessions.
+        if client.tx.try_send(msg).is_err() {
+            eprintln!("omp-firefox-host: client {} unavailable, disconnecting", client_id);
+            self.clients.remove(&client_id);
+            return false;
         }
+        true
     }
 
     fn cleanup(&self) {

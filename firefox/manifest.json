@@ -12,9 +12,9 @@
       "data_collection_permissions": { "required": ["none"] }
     }
   },
-  "permissions": ["nativeMessaging", "tabs", "tabGroups", "<all_urls>", "storage"],
+  "permissions": ["nativeMessaging", "tabs", "tabGroups", "<all_urls>", "storage", "downloads"],
   "background": {
-    "scripts": ["background.js"],
+    "scripts": ["downloads.js", "background.js"],
     "persistent": true
   },
   "icons": {

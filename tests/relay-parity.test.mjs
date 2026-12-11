@@ -4,18 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { findMatchingTab, TabSelection } from "../omp/tab-target.mjs";
 
 describe("Relay feature parity: tab matching and tab line formatting", () => {
-  function findMatchingTab(tabs, target) {
-    const query = target.toLowerCase().trim();
-    if (!query) return undefined;
-    return tabs.find((t) => {
-      const url = (t.url || "").toLowerCase();
-      const title = (t.title || "").toLowerCase();
-      return url.includes(query) || title.includes(query);
-    });
-  }
-
   function tabLine(t, currentTab) {
     const marks = [
       t.id === currentTab ? "*" : " ",
@@ -33,26 +24,38 @@ describe("Relay feature parity: tab matching and tab line formatting", () => {
     { id: 30, windowId: 1, active: false, title: "Local App", url: "http://localhost:3000/app", agent: true, discarded: true },
   ];
 
+  const match = (tabs, target) => findMatchingTab(tabs, target, (tab) => tabLine(tab));
+
   it("matches tab by URL substring (case-insensitive)", () => {
-    const matched = findMatchingTab(sampleTabs, "localhost:3000");
+    const matched = match(sampleTabs, "localhost:3000");
     assert.ok(matched);
     assert.equal(matched.id, 30);
   });
 
   it("matches tab by title substring (case-insensitive)", () => {
-    const matched = findMatchingTab(sampleTabs, "github");
+    const matched = match(sampleTabs, "github");
     assert.ok(matched);
     assert.equal(matched.id, 20);
   });
 
   it("returns undefined when no tab matches query", () => {
-    const matched = findMatchingTab(sampleTabs, "nonexistent");
+    const matched = match(sampleTabs, "nonexistent");
     assert.equal(matched, undefined);
   });
 
   it("returns undefined for empty or whitespace query", () => {
-    assert.equal(findMatchingTab(sampleTabs, ""), undefined);
-    assert.equal(findMatchingTab(sampleTabs, "   "), undefined);
+    assert.equal(match(sampleTabs, ""), undefined);
+    assert.equal(match(sampleTabs, "   "), undefined);
+  });
+
+  it("reports both tab IDs instead of choosing the first substring match", () => {
+    const duplicate = { ...sampleTabs[1], id: 21, windowId: 2, title: "PR review", url: "https://example.test/github" };
+    assert.throws(() => match([duplicate, ...sampleTabs], "GITHUB"), (error) => {
+      assert.match(error.message, /explicit tabId/);
+      assert.match(error.message, /tab 20 \(win 1\)/);
+      assert.match(error.message, /tab 21 \(win 2\)/);
+      return true;
+    });
   });
 
   it("formats tab line with pinned and discarded status marks", () => {
@@ -65,6 +68,17 @@ describe("Relay feature parity: tab matching and tab line formatting", () => {
     assert.ok(discardedLine.includes("discarded"), "Discarded tab includes 'discarded' mark");
     assert.ok(discardedLine.includes("agent"), "Agent tab includes 'agent' mark");
   });
+});
+
+it("keeps a popup handoff when an older in-flight tool finishes", () => {
+  const selection = new TabSelection();
+  selection.replace(20);
+  const inFlight = selection.revision;
+  selection.replace(30);
+  selection.setFromTool(20, inFlight);
+  assert.equal(selection.current, 30);
+  selection.setFromTool(10, selection.revision);
+  assert.equal(selection.current, 10, "A new tool can still change the current tab");
 });
 
 describe("Relay feature parity: tab group hygiene", () => {
