@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { findMatchingTab, TabSelection } from "../omp/tab-target.mjs";
+import { findMatchingTab, findMatchingTabs, TabSelection } from "../omp/tab-target.mjs";
 
 describe("Relay feature parity: tab matching and tab line formatting", () => {
   function tabLine(t, currentTab) {
@@ -46,6 +46,12 @@ describe("Relay feature parity: tab matching and tab line formatting", () => {
   it("returns undefined for empty or whitespace query", () => {
     assert.equal(match(sampleTabs, ""), undefined);
     assert.equal(match(sampleTabs, "   "), undefined);
+  });
+
+  it("lists matching tabs once each even when the title and URL both match", () => {
+    const duplicate = { ...sampleTabs[1], id: 21, discarded: true, title: "" };
+    const matches = findMatchingTabs([...sampleTabs, duplicate], " GitHub ");
+    assert.deepEqual(matches, [sampleTabs[1], duplicate]);
   });
 
   it("reports both tab IDs instead of choosing the first substring match", () => {

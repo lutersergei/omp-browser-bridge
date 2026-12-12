@@ -1,13 +1,13 @@
 {
   "manifest_version": 2,
-  "name": "OMP Browser Bridge",
+  "name": "OMP Bridge for Zen (lutersergei)",
   "version": "0.3.1",
   "description": "Lets the omp coding agent browse in this browser through native messaging.",
-  "author": "Omair Ahmed",
-  "homepage_url": "https://github.com/ofa1/omp-browser-bridge",
+  "author": "Omair Ahmed, fork by lutersergei",
+  "homepage_url": "https://github.com/lutersergei/omp-browser-bridge/tree/feat/zen-workflows",
   "browser_specific_settings": {
     "gecko": {
-      "id": "omp-firefox-bridge@omairahmed",
+      "id": "omp-zen-bridge@lutersergei",
       "strict_min_version": "142.0",
       "data_collection_permissions": { "required": ["none"] }
     }
@@ -24,7 +24,7 @@
   },
   "browser_action": {
     "default_area": "navbar",
-    "default_title": "OMP Browser Bridge",
+    "default_title": "OMP Bridge for Zen (lutersergei)",
     "default_icon": "icons/toolbar-glyph-dark.svg",
     "theme_icons": [
       {

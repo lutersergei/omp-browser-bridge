@@ -1,0 +1,9 @@
+{
+  "name": "zen-bridge",
+  "displayName": "Zen Browser Bridge",
+  "description": "Use an existing signed-in Zen or Firefox tab via the local zen-bridge CLI, without MCP.",
+  "version": "0.1.0",
+  "author": { "name": "lutersergei" },
+  "repository": "https://github.com/lutersergei/omp-browser-bridge",
+  "license": "MIT"
+}

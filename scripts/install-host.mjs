@@ -6,7 +6,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-export const DEFAULT_EXTENSION_ID = "omp-firefox-bridge@omairahmed";
+export const DEFAULT_EXTENSION_ID = "omp-zen-bridge@lutersergei";
 
 export function resolveRoot() {
   const currentDir = path.dirname(fileURLToPath(import.meta.url));

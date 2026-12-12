@@ -84,6 +84,40 @@ const MIME_TYPES: Record<string, string> = {
   ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 };
 
+/** Stream files to Firefox once, for the next upload step on the same connection. */
+export async function stageFiles(
+  files: string[] | undefined,
+  cwd: string,
+  send: (chunk: { id: string; name: string; type: string; data: string }) => Promise<unknown>,
+): Promise<string[]> {
+  if (!Array.isArray(files) || !files.length) throw new Error("upload needs files: [paths]");
+  const resolved = await Promise.all(
+    files.map(async (file) => {
+      const full = path.resolve(cwd, file);
+      const stat = await fs.stat(full);
+      if (!stat.isFile()) throw new Error(`upload: ${file} is not a regular file`);
+      return { full, size: stat.size };
+    }),
+  );
+  const total = resolved.reduce((sum, f) => sum + f.size, 0);
+  if (total > MAX_UPLOAD_BYTES) throw new Error(`upload: ${(total / 1048576).toFixed(1)} MB exceeds the ${MAX_UPLOAD_BYTES / 1048576} MB limit per step`);
+  const ids: string[] = [];
+  for (const { full } of resolved) {
+    const data = await fs.readFile(full);
+    const id = crypto.randomUUID();
+    const name = path.basename(full);
+    const type = MIME_TYPES[path.extname(full).toLowerCase()] ?? "application/octet-stream";
+    let offset = 0;
+    do {
+      const chunk = data.subarray(offset, offset + UPLOAD_CHUNK_BYTES).toString("base64");
+      await send({ id, name, type, data: chunk });
+      offset += UPLOAD_CHUNK_BYTES;
+    } while (offset < data.length);
+    ids.push(id);
+  }
+  return ids;
+}
+
 // H5: Sanitize tab titles and URLs (remove newlines and control characters)
 function sanitizeText(str: string): string {
   // Replace newlines and ASCII control characters (0x00-0x1F, 0x7F) with space
@@ -204,36 +238,6 @@ export default function firefoxExtension(pi: ExtensionAPI) {
       if (params.tabId === selection.current && /No tab with id|Invalid tab ID/i.test(String(e))) selection.replace(undefined);
       throw e;
     }
-  }
-
-  /** Streams local files to the extension in chunks; returns staging ids for an upload step. */
-  async function stageFiles(files: string[] | undefined, cwd: string, signal?: AbortSignal): Promise<string[]> {
-    if (!files?.length) throw new Error("upload needs files: [paths]");
-    const resolved = await Promise.all(
-      files.map(async (file) => {
-        const full = path.resolve(cwd, file);
-        const stat = await fs.stat(full);
-        if (!stat.isFile()) throw new Error(`upload: ${file} is not a regular file`);
-        return { full, size: stat.size };
-      }),
-    );
-    const total = resolved.reduce((sum, f) => sum + f.size, 0);
-    if (total > MAX_UPLOAD_BYTES) throw new Error(`upload: ${(total / 1048576).toFixed(1)} MB exceeds the ${MAX_UPLOAD_BYTES / 1048576} MB limit per step`);
-    const ids: string[] = [];
-    for (const { full } of resolved) {
-      const data = await fs.readFile(full);
-      const id = crypto.randomUUID();
-      const name = path.basename(full);
-      const type = MIME_TYPES[path.extname(full).toLowerCase()] ?? "application/octet-stream";
-      let offset = 0;
-      do {
-        const chunk = data.subarray(offset, offset + UPLOAD_CHUNK_BYTES).toString("base64");
-        await rpc("stageFile", { id, name, type, data: chunk }, signal);
-        offset += UPLOAD_CHUNK_BYTES;
-      } while (offset < data.length);
-      ids.push(id);
-    }
-    return ids;
   }
 
   function requireTab(tabId: number | undefined): number {
@@ -592,7 +596,12 @@ export default function firefoxExtension(pi: ExtensionAPI) {
       }
       const steps = [];
       for (const step of params.steps) {
-        steps.push(step.action === "upload" ? { ...step, files: await stageFiles(step.files, ctx.cwd, signal) } : step);
+        if (step.action === "upload") {
+          const files = await stageFiles(step.files, ctx.cwd, chunk => rpc("stageFile", chunk, signal));
+          steps.push({ ...step, files });
+        } else {
+          steps.push(step);
+        }
       }
       const waitBudget = params.steps.reduce((sum, s) => sum + (s.timeoutMs ?? 10_000) + 15_000, 0);
       const res = await rpc<ActResult>("act", { tabId: id, steps }, signal, waitBudget + 10_000);

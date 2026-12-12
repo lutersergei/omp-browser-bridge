@@ -22,10 +22,10 @@ describe("manifest and package version synchronization", () => {
     );
   });
 
-  it("gecko add-on ID matches expected literal ID", () => {
+  it("packaged host authorizes the same add-on as the Firefox manifest", () => {
     const geckoId = manifest.browser_specific_settings?.gecko?.id;
-    assert.equal(geckoId, "omp-firefox-bridge@omairahmed");
-    assert.equal(DEFAULT_EXTENSION_ID, "omp-firefox-bridge@omairahmed");
+    assert.ok(geckoId);
+    assert.equal(DEFAULT_EXTENSION_ID, geckoId);
   });
 
   it("all files referenced in firefox/manifest.json exist on disk", () => {

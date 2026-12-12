@@ -52,11 +52,10 @@ flowchart LR
 
 Follow these steps to connect `omp` to your Firefox browser:
 
-1. **Install the omp plugin**:
+1. **Link the plugin from this fork** in the repository root:
    ```bash
-   omp plugin install github:ofa1/omp-browser-bridge
+   omp plugin link .
    ```
-   *(For local development or cloning, use `omp plugin link .` instead).*
 
 2. **Register the native messaging host**:
    Inside an `omp` session, run:
@@ -66,7 +65,7 @@ Follow these steps to connect `omp` to your Firefox browser:
    This copies the native host files into `~/.omp/firefox/host/`, selects an available Node.js runtime (>= 18) or the embedded `omp` runtime, and writes the native messaging manifest for Firefox.
 
 3. **Install the Firefox Add-on**:
-   Install the **OMP Browser Bridge** extension from [addons.mozilla.org (AMO)](https://addons.mozilla.org/firefox/addon/omp-browser-bridge/) *(listing pending public publication; alternatively load `firefox/` as a temporary add-on in `about:debugging` during development)*.
+   Install the Mozilla-signed **OMP Bridge for Zen (lutersergei)** `.xpi` from `about:addons` using **Install Add-on From File**. The upstream store extension uses a different ID. For development, load `firefox/manifest.json` temporarily via `about:debugging`.
 
 4. **Enable browser control**:
    Inside `omp`, turn on browser control:
@@ -87,6 +86,21 @@ Follow these steps to connect `omp` to your Firefox browser:
 | `/firefox setup` | Copy native host to `~/.omp/firefox/host/` and register manifest with Firefox. |
 | `/firefox uninstall` | Deregister the native host manifests and remove `~/.omp/firefox/host/`. |
 | `omp --firefox` | CLI flag to automatically enable Firefox bridge on session startup. |
+
+### Antigravity CLI (AGY) without MCP
+
+Use the same signed browser add-on and native host as OMP. With Bun and `~/.local/bin` on `PATH`, run from this checkout:
+
+```sh
+mkdir -p ~/.local/bin
+ln -s "$PWD/omp/zen-bridge.ts" ~/.local/bin/zen-bridge
+agy plugin install "$PWD/agy"
+zen-bridge status
+```
+
+In a new AGY session ask to read a Zen tab by title or URL. To choose a tab from the browser, ask AGY to wait for a handoff, then select **AGY** in the bridge popup and click **Send current tab**. The receiver is only listed while `zen-bridge receive` is waiting. Other commands use an explicit handle bound to the browser session. No background service or MCP configuration is added.
+
+`zen-bridge --help` lists operations. AGY's shell permissions apply, not OMP's approval tiers. Page actions run as the signed-in user. Only send the intended tab to the agent.
 
 ### Hand a Zen tab to a session
 

@@ -104,7 +104,7 @@ describe("shell escaping and wrapper generation", () => {
 describe("manifest content generation", () => {
   it("creates valid native messaging JSON manifest", () => {
     const wrapperPath = "/home/user/.omp/firefox/host/omp-firefox-host";
-    const extensionId = "omp-firefox-bridge@omairahmed";
+    const extensionId = DEFAULT_EXTENSION_ID;
     const raw = buildManifestContent(wrapperPath, extensionId);
     const parsed = JSON.parse(raw);
 

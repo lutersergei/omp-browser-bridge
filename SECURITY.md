@@ -62,7 +62,7 @@ OMP Browser Bridge allows the `omp` coding agent to inspect web pages, capture s
 The add-on does not run in Private Browsing windows by default unless explicitly granted permission by the user in `about:addons` ("Run in Private Windows").
 
 #### D7: Native Host Extension Binding
-The native messaging host manifest specifies `allowed_extensions: ["omp-firefox-bridge@omairahmed"]`. Firefox strictly prevents any other add-on from launching or communicating with this native host unless the extension ID matches.
+The native messaging host manifest specifies `allowed_extensions: ["omp-zen-bridge@lutersergei"]`. Only the fork, not the upstream add-on, may connect through Firefox native messaging.
 
 ---
 

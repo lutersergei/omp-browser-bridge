@@ -2,15 +2,24 @@
  * @template {{ url?: string, title?: string }} T
  * @param {T[]} tabs
  * @param {string} target
+ */
+export function findMatchingTabs(tabs, target) {
+  const query = target.toLowerCase().trim();
+  if (!query) return [];
+  return tabs.filter((tab) => tab.url?.toLowerCase().includes(query) || tab.title?.toLowerCase().includes(query));
+}
+
+/**
+ * @template {{ url?: string, title?: string }} T
+ * @param {T[]} tabs
+ * @param {string} target
  * @param {(tab: T) => string} tabLine
  */
 export function findMatchingTab(tabs, target, tabLine) {
-  const query = target.toLowerCase().trim();
-  if (!query) return undefined;
-  const matches = tabs.filter((tab) => tab.url?.toLowerCase().includes(query) || tab.title?.toLowerCase().includes(query));
+  const matches = findMatchingTabs(tabs, target);
   if (matches.length > 1) {
     const candidates = matches.slice(0, 10).map(tabLine).join("\n");
-    const more = matches.length > 10 ? `\n… and ${matches.length - 10} more; list tabs to see them.` : "";
+    const more = matches.length > 10 ? `\n… and ${matches.length - 10} more; narrow the search.` : "";
     throw new Error(`Multiple tabs match ${JSON.stringify(target)}. Pass an explicit tabId:\n${candidates}${more}`);
   }
   return matches[0];

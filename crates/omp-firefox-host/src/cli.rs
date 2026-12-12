@@ -4,7 +4,7 @@ use std::fs;
 #[allow(unused_imports)]
 use std::path::{Path, PathBuf};
 
-pub const EXTENSION_ID: &str = "omp-firefox-bridge@omairahmed";
+pub const EXTENSION_ID: &str = "omp-zen-bridge@lutersergei";
 
 pub enum CliCommand {
     RunNativeHost,
