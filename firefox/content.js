@@ -125,7 +125,7 @@
     return false;
   }
 
-  function nameOf(el) {
+  function nameOf(el, role) {
     const aria = el.getAttribute("aria-label");
     if (aria?.trim()) return clean(aria);
     const labelledBy = el.getAttribute("aria-labelledby");
@@ -141,7 +141,7 @@
       if (["submit", "button", "reset"].includes(el.type)) return clean(el.value);
       if (el.type === "image") return clean(el.alt);
     }
-    if (el.localName !== "select" && !el.isContentEditable) {
+    if (role !== "menu" && el.localName !== "select" && !el.isContentEditable) {
       const t = el.innerText;
       if (t?.trim()) return clean(t);
     }
@@ -153,7 +153,7 @@
   function describe(el, includeValue = true) {
     const role = roleOf(el) || "clickable";
     const parts = [`[${refOf(el)}] ${role}`];
-    const name = nameOf(el);
+    const name = nameOf(el, role);
     if (name) parts.push(JSON.stringify(name));
     if (role === "link") {
       const rawHref = (el.getAttribute("href") || "").trim();
@@ -204,14 +204,13 @@
     if (!root || isOverlay(root)) return null;
 
     function firstMatch(scope) {
-      try {
-        const found = scope.querySelector(selector);
-        if (!found || !isOverlay(found)) return found;
-        // Only scan all matches when the cursor masks a real page element.
-        for (const el of scope.querySelectorAll(selector)) {
-          if (!isOverlay(el)) return el;
-        }
-      } catch {}
+      // Invalid CSS must fail, not satisfy a wait for a missing element.
+      const found = scope.querySelector(selector);
+      if (!found || !isOverlay(found)) return found;
+      // Only scan all matches when the cursor masks a real page element.
+      for (const el of scope.querySelectorAll(selector)) {
+        if (!isOverlay(el)) return el;
+      }
       return null;
     }
 
@@ -349,8 +348,9 @@
         const expandEditor = !onlyRefs && selector && el.isContentEditable && !el.parentElement?.isContentEditable;
         if (onlyRefs) lines.push(describe(el));
         else cur += ` ${describe(el, !expandEditor)} `;
-        // Custom dropdowns (Select2 etc.) put their options inside role=listbox; expose them as refs too.
-        if (expandEditor || (roleOf(el) === "listbox" && el.localName !== "select" && el.querySelector("[role=option]"))) {
+        // A focusable menu is still a container: its items need their own action refs.
+        const role = roleOf(el);
+        if (expandEditor || role === "menu" || (role === "listbox" && el.localName !== "select" && el.querySelector("[role=option]"))) {
           flush();
           walkChildren(el);
           flush();
@@ -664,9 +664,68 @@
     el.dispatchEvent(new EventCtor("change", { bubbles: true }));
   }
 
-  function scroll(el, value) {
-    const target = el || document.scrollingElement || document.documentElement;
-    const page = el ? el.clientHeight : window.innerHeight;
+  function scrollable(el, explicit = false) {
+    if (!el.clientHeight || el.scrollHeight <= el.clientHeight) return false;
+    const overflow = style(el).overflowY;
+    // Hidden suppresses the scrollbar, not programmatic scrolling. Clip disables both.
+    return overflow === "auto" || overflow === "scroll" || (explicit && overflow === "hidden");
+  }
+
+  function mainRegion() {
+    for (const main of document.querySelectorAll("main, [role=main]")) {
+      if (!visible(main)) continue;
+      const r = main.getBoundingClientRect();
+      if (r.right > 0 && r.bottom > 0 && r.left < window.innerWidth && r.top < window.innerHeight) return main;
+    }
+    return document.body || document.documentElement;
+  }
+
+  function scrollTarget(el) {
+    const page = document.scrollingElement || document.documentElement;
+    if (!el && page.scrollHeight > window.innerHeight) {
+      const overflow = style(page).overflowY;
+      const effective = overflow === "visible" && document.body ? style(document.body).overflowY : overflow;
+      if (effective !== "hidden" && effective !== "clip") return page;
+    }
+
+    // Only fall back for a fixed shell, never when the requested list hits a boundary.
+    const scope = el || mainRegion();
+    if ((scope === page && el) || scrollable(scope, !!el)) return scope;
+    const doc = scope.ownerDocument;
+    const win = doc.defaultView;
+    const box = scope.getBoundingClientRect();
+    const x = (Math.max(0, box.left) + Math.min(win.innerWidth, box.right)) / 2;
+    const y = (Math.max(0, box.top) + Math.min(win.innerHeight, box.bottom)) / 2;
+    for (let node = doc.elementFromPoint(x, y); node && node !== scope && scope.contains(node); node = node.parentElement) {
+      if (scrollable(node)) return node;
+    }
+
+    // The centre may be empty or covered by a player. Prefer the largest visible list.
+    let best = el || page;
+    let area = 0;
+    function scan(root) {
+      const shadow = root.openOrClosedShadowRoot || root.shadowRoot;
+      if (shadow) scan(shadow);
+      for (const node of root.children) {
+        if (isOverlay(node)) continue;
+        if (scrollable(node) && visible(node)) {
+          const r = node.getBoundingClientRect();
+          const width = Math.min(r.right, win.innerWidth) - Math.max(r.left, 0);
+          const height = Math.min(r.bottom, win.innerHeight) - Math.max(r.top, 0);
+          if (width > 0 && height > 0 && width * height > area) {
+            best = node;
+            area = width * height;
+          }
+        }
+        scan(node);
+      }
+    }
+    scan(scope);
+    return best;
+  }
+
+  function scroll(target, value) {
+    const page = target === document.scrollingElement ? window.innerHeight : target.clientHeight;
     const v = value ?? "down";
     if (v === "top") target.scrollTo({ top: 0, behavior: "instant" });
     else if (v === "bottom") target.scrollTo({ top: target.scrollHeight, behavior: "instant" });
@@ -675,7 +734,7 @@
       if (!Number.isFinite(dy)) throw new Error(`scroll value must be up/down/top/bottom or pixels, got ${v}`);
       target.scrollBy({ top: dy, behavior: "instant" });
     }
-    return `scrollY=${Math.round(el ? el.scrollTop : window.scrollY)} of ${target.scrollHeight}`;
+    return `scrollY=${Math.round(target.scrollTop)} of ${target.scrollHeight}`;
   }
 
   function upload(el, files) {
@@ -799,8 +858,15 @@
   function act(step, showCursor) {
     const { action } = step;
     const el = resolve(step);
-    if (!el && !["press", "scroll"].includes(action)) throw new Error(`${action} needs ref or selector`);
-    if (el && action !== "scroll") el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    if (action === "scroll") {
+      const target = scrollTarget(el);
+      const nested = target !== document.scrollingElement && target !== el;
+      if (showCursor && target !== document.scrollingElement) pointAt(target, action);
+      const label = nested ? `nested [${refOf(target)}] ` : el ? `${describe(el)} ` : "";
+      return label + scroll(target, step.value);
+    }
+    if (!el && action !== "press") throw new Error(`${action} needs ref or selector`);
+    if (el) el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     const desc = el ? describe(el) : "";
     if (showCursor && el && action !== "upload") pointAt(el, action);
     let note = "";
@@ -841,9 +907,6 @@
         form.requestSubmit();
         break;
       }
-      case "scroll":
-        note = scroll(el, step.value);
-        break;
       case "upload":
         note = upload(el, step.files);
         break;
@@ -872,11 +935,21 @@
     return { documentUrl, expectedUrl: expectedUrl.href, clickedAt };
   }
 
-  function check({ selector, text, exactText, exactValue, gone, frameSelector } = {}) {
+  // Evaluate alternatives against one DOM in one message, in caller-defined priority order.
+  function checkAny(conditions) {
+    for (const c of conditions) {
+      const result = check(c, true);
+      if (result === true || result.matches) return { matched: c.name };
+    }
+    return { matched: null };
+  }
+
+  function check({ selector, text, exactText, exactValue, gone, frameSelector } = {}, alternative = false) {
     let found = true;
     let root = document;
     if (frameSelector) {
       const frame = document.querySelector(frameSelector);
+      if (!frame && alternative) return false;
       if (!frame) throw new Error(`No frame matches frameSelector ${frameSelector}`);
       try {
         root = frame.contentDocument || root;
@@ -1063,7 +1136,7 @@
             result = clickDownload(msg.args);
             break;
           case "check":
-            result = check(msg.args);
+            result = msg.args.anyOf ? checkAny(msg.args.anyOf) : check(msg.args);
             break;
           case "prepareCrop":
             result = prepareCrop(msg.args);

@@ -525,13 +525,18 @@ function takeStaged(ids) {
 }
 
 async function runActSteps(tabId, steps, timeoutMs, owner) {
+  // Native clients can submit batches directly. Reject these before the first side effect.
+  if (steps.some((step, i) => step.anyOf !== undefined && (step.action !== "wait" || i !== steps.length - 1))) {
+    throw new Error("wait with anyOf must be the last step");
+  }
   const done = [];
+  let matched;
   for (const [i, step] of steps.entries()) {
     try {
       if (paused) throw new Error(PAUSE_ERROR);
       if (step.action === "wait") {
-        await waitFor(tabId, step);
-        done.push(`wait ✓`);
+        matched = await waitFor(tabId, step);
+        done.push(matched === undefined ? "wait ✓" : `wait ✓ matched=${JSON.stringify(matched)}`);
         continue;
       }
       const isNav = isNavigatingAction(step);
@@ -564,7 +569,7 @@ async function runActSteps(tabId, steps, timeoutMs, owner) {
       return { steps: done, error: `step ${i + 1} (${step.action}) failed: ${e.message}`, tab: await tabInfo(tabId, owner) };
     }
   }
-  return { steps: done, tab: await tabInfo(tabId, owner) };
+  return { steps: done, matched, tab: await tabInfo(tabId, owner) };
 }
 
 // Only eval (when allowed) may use executeScript({ code }).
@@ -744,51 +749,76 @@ async function navigate({ tabId, url, action, timeoutMs = 20000 }, owner) {
   return { ...(await tabInfo(tabId, owner)), loaded };
 }
 
-async function waitFor(tabId, { selector, text, exactText, exactValue, url, gone, frameSelector, timeoutMs = 10000 }) {
+// A URL-only match needs no content script, even on a privileged page. Only
+// earlier DOM conditions can outrank it, so check those in one message.
+async function matchAlternatives(tabId, conditions, currentUrl) {
+  let fallback;
+  let candidates = conditions;
+  if (currentUrl !== undefined) {
+    candidates = [];
+    for (const c of conditions) {
+      if (c.url && currentUrl.includes(c.url) === !!c.gone) continue;
+      if (!c.selector && !c.text) {
+        fallback = c.name;
+        break;
+      }
+      candidates.push(c);
+    }
+  }
+  if (!candidates.length) return fallback;
+  const result = await sendTab(tabId, "check", { anyOf: candidates }, 3000);
+  return result.matched ?? fallback;
+}
+
+async function waitFor(tabId, { selector, text, exactText, exactValue, url, gone, frameSelector, anyOf, timeoutMs = 10000 }) {
   const expected = exactValue ?? exactText;
   if (expected !== undefined && (!selector || text !== undefined || gone || (exactText !== undefined && exactValue !== undefined))) {
     throw new Error("Exact wait requires a selector and one of exactText/exactValue; do not combine it with text or gone");
   }
   let observed = "not checked";
-  if (!selector && !text && !url) throw new Error("wait needs selector, text, or url");
+  if (!anyOf && !selector && !text && !url) throw new Error("wait needs selector, text, or url");
+  const needsUrl = url || anyOf?.some(c => c.url);
   const deadline = Date.now() + timeoutMs;
   let pollDelay = 40;
-  while (true) {
+  // The deadline governs retries. Even timeoutMs:0 gets one complete IPC probe.
+  do {
     if (paused) throw new Error(PAUSE_ERROR);
-    let ok = false;
-    if (url) {
-      const t = await browser.tabs.get(tabId);
-      ok = t.url.includes(url) !== !!gone;
-    }
-    if ((selector || text) && (!url || ok)) {
-      try {
-        const result = await sendTab(tabId, "check", { selector, text, exactText, exactValue, gone: !!gone, frameSelector }, 3000);
-        if (expected === undefined) ok = result;
-        else {
+    const currentUrl = needsUrl ? (await browser.tabs.get(tabId)).url : undefined;
+    try {
+      if (anyOf) {
+        const matched = await matchAlternatives(tabId, anyOf, currentUrl);
+        if (matched !== undefined) return matched;
+      } else if (!url || currentUrl.includes(url) !== !!gone) {
+        if (!selector && !text) return;
+        const args = { selector, text, exactText, exactValue, gone: !!gone, frameSelector };
+        const result = await sendTab(tabId, "check", args, 3000);
+        if (expected === undefined) {
+          if (result) return;
+        } else {
           if (typeof result?.matches !== "boolean") throw new Error("Update the Firefox add-on to use exact waits");
-          ok = result.matches;
+          if (result.matches) return;
           observed = result.observed;
         }
-      } catch (e) {
-        if (!isNavigationError(e) && !/timed out|returned nothing/.test(e.message)) throw e;
-        ok = false;
       }
+    } catch (e) {
+      if (!isNavigationError(e) && !/^Page script (timed out|returned nothing)/.test(e.message)) throw e;
     }
-    if (ok) return;
-    if (Date.now() > deadline) {
-      const detail = expected === undefined ? "" : `: ${selector} expected ${JSON.stringify(expected.slice(0, 160))}, last observed ${observed}`;
-      throw new Error(`wait timed out after ${timeoutMs}ms${detail}`);
-    }
-    await sleep(pollDelay);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await sleep(Math.min(pollDelay, remaining));
     pollDelay = Math.min(pollDelay * 1.5, 200);
-  }
+  } while (Date.now() < deadline);
+  let detail = "";
+  if (anyOf) detail = `: none matched ${JSON.stringify(anyOf.map(c => c.name))}`;
+  else if (expected !== undefined) detail = `: ${selector} expected ${JSON.stringify(expected.slice(0, 160))}, last observed ${observed}`;
+  throw new Error(`wait timed out after ${timeoutMs}ms${detail}`);
 }
 
 let captureSequence = 0;
 
 const methods = {
   async ping() {
-    return { version: VERSION, paused, browserSession, userAgent: navigator.userAgent, exactWait: true, tabHandoff: sessions !== null };
+    return { version: VERSION, paused, browserSession, userAgent: navigator.userAgent, exactWait: true, waitAnyOf: true, extractAttributes: true, tabHandoff: sessions !== null };
   },
 
   async stageFile({ id, name, type, data }) {

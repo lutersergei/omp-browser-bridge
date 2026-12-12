@@ -3,8 +3,8 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { FirefoxBridge } from "./client.ts";
-import { actions, checkTableResult, validateOptions } from "./arguments.mjs";
-import { stageFiles } from "./index.ts";
+import { actions, checkAttributeSupport, checkTableResult, checkWaitSupport, validateOptions } from "./arguments.mjs";
+import { type ActResult, stageFiles } from "./index.ts";
 import { SnapshotHistory } from "./snapshot-diff.mjs";
 import { findMatchingTabs } from "./tab-target.mjs";
 
@@ -13,13 +13,14 @@ const extractHelp = `zen-bridge extract HANDLE JSON | -
     tableIndex is zero-based (default 0); matchedTables counts matching HTML tables
     in DOM order, including tables in separate wrappers. total counts rows in
     the selected table. Keep tableIndex unchanged when paging through its rows.
-  {"kind":"items","selector":".card","fields":{"title":"h2","price":".price"}}
-    fields: 1-16 names mapped to CSS selectors within each item. Use ":scope" or
-    "" for the item's own text, e.g. {"text":":scope"}. Text only,
-    not attributes such as href or src. Missing fields are null; empty text is "".
+  {"kind":"items","selector":".card","fields":{"title":"h2","id":{"attr":"data-id"},"url":{"selector":"a","attr":"href"},"image":{"selector":"img","attr":"src"}}}
+    fields: 1-16 names. A CSS string reads text; ":scope" or "" reads the item.
+    {attr,selector?} reads a raw HTML attribute on the first matching child or,
+    without selector, on the item. Relative URLs stay relative. Missing: null;
+    present but empty: "". Attributes are never clipped; narrow oversized records.
   Both: selector (CSS), optional frameSelector (same-origin iframe), offset
   (zero-based row/item, default 0), limit (1-100, default 25), maxTextChars
-  (1-256 per cell/field, default 160). Check truncated and follow nextOffset.`;
+  (1-256 per cell/text field, default 160). Check truncated and follow nextOffset.`;
 
 const actHelp = `zen-bridge act HANDLE JSON | -
   {"steps":[{"action":"click","ref":3},{"action":"wait","selector":"[role=status]","exactText":"Saved","timeoutMs":5000}],"diff":{"selector":"main"}}
@@ -30,13 +31,21 @@ const actHelp = `zen-bridge act HANDLE JSON | -
     Defaults to the focused element. Synthetic key events do not perform native
     contenteditable edits: Backspace can succeed without deleting in ProseMirror or TipTap.
   scroll: value "up", "down", "top", "bottom" or pixels (default target: page).
+    Fixed pages/containers try a visible list inside. "nested [N]" identifies
+    that list for later ref:N steps; scrollY is the actual target's offset.
   upload: files is a list of local paths, up to 50 MB per step.
   wait: selector (visible), text (document substring, not scoped to selector),
     url (substring), gone:true (wait for absence), frameSelector, timeoutMs
     (default 10000). For exact matches use selector and either exactText
     (trimmed visible text) or exactValue (including ""); omit text and gone.
+  Final step only: {"action":"wait","timeoutMs":5000,"anyOf":[{"name":"error","selector":"[role=alert]"},{"name":"confirm","selector":"[role=dialog]"},{"name":"saved","selector":"#status","exactText":"Saved"}]}
+    2-16 unique names; each condition uses the same wait fields. One shared
+    timeoutMs outside anyOf, no other outer conditions. First matching entry
+    in array order wins. Read result.matched before deciding what to do next.
   Root options: diff (snapshot options for before/after comparison), timeoutMs
-  (navigation wait per action, default 15000). Stops on error; do not retry blindly.`;
+  (navigation wait per action, default 15000). Stops on error; do not retry blindly.
+  wait timeoutMs:0 checks once. If only the final snapshot fails, act returns
+  steps, matched (if applicable), diff:null and diffError. Do not repeat the action.`;
 
 const help = `zen-bridge status | find 'title or URL fragment' | open URL | receive [label]
 zen-bridge snapshot|extract|act|download|screenshot|navigate|eval HANDLE [JSON|-]
@@ -51,12 +60,13 @@ object or '-' for stdin. Output is JSON. Failed actions exit nonzero; do not ret
              scope: "page" (default) | "viewport" (visible area only)
              Use selector in page mode to read full contenteditable blocks.
   extract    {"kind":"table","selector":"table","tableIndex":0}  (returns matchedTables)
-             {"kind":"items","selector":".card","fields":{"text":":scope","title":"h2"}}  (text only, no href/src)
+             {"kind":"items","selector":".card","fields":{"text":":scope","url":{"selector":"a","attr":"href"}}}
   act        {"steps":[{"action":"click","ref":3},{"action":"wait","selector":"[role=status]","exactText":"Saved"}],"diff":{"selector":"main"}}
              Actions: ${actions.join(", ")}.
              ref or selector (+frameSelector); fill/type/select/scroll use value; upload uses files.
              press: {"action":"press","value":"Backspace"} (not "key"); synthetic, no native contenteditable edits.
              wait: selector, frameSelector, text, url, gone, exactText, exactValue, timeoutMs
+             Final wait: anyOf with named conditions returns matched. See act --help.
   download   {"selector":"a[download]"}  (expectedUrl for buttons)
   screenshot HANDLE                          current viewport; JSON optional (same as '{}')
   screenshot HANDLE '{"selector":"main"}'    capture the element in document coordinates
@@ -69,7 +79,7 @@ and after an action, include diff:{} or diff:{selector:...} in act.
 Details: zen-bridge act --help | zen-bridge extract --help`;
 
 type Tab = { id: number; title: string; url: string; loaded?: boolean; active: boolean; discarded: boolean };
-type Info = { version: string; browserSession: string; paused: boolean; tabHandoff: boolean; exactWait: boolean };
+type Info = { version: string; browserSession: string; paused: boolean; tabHandoff: boolean; exactWait: boolean; waitAnyOf?: boolean; extractAttributes?: boolean };
 type Params = Record<string, unknown>;
 type Step = { action: string; files?: string[]; timeoutMs?: number };
 
@@ -124,7 +134,10 @@ function describe(info: Info, t: Tab) {
 
 async function execute(bridge: FirefoxBridge, cmd: string, arg: string, p: Params) {
   const info = await bridge.call<Info>("ping", {});
-  if (cmd === "status") return { version: info.version, paused: info.paused, handoff: info.tabHandoff, exactWait: info.exactWait };
+  if (cmd === "status") return {
+    version: info.version, paused: info.paused, handoff: info.tabHandoff, exactWait: info.exactWait,
+    waitAnyOf: !!info.waitAnyOf, extractAttributes: !!info.extractAttributes,
+  };
   if (cmd === "open") return describe(info, await bridge.call<Tab>("tabs", { action: "open", url: webUrl(arg) }));
   if (cmd === "find") {
     if (!arg?.trim()) throw new Error("Supply part of the title or URL");
@@ -142,7 +155,7 @@ async function execute(bridge: FirefoxBridge, cmd: string, arg: string, p: Param
   if (cmd === "close" || cmd === "activate") return bridge.call("tabs", { action: cmd, tabId });
   if (cmd === "act") {
     const steps = p.steps as Step[];
-    if (!info.exactWait && steps.some(s => "exactText" in s || "exactValue" in s)) throw new Error("Update the add-on for exact waits");
+    checkWaitSupport(info, steps);
     const history = new SnapshotHistory();
     const observe = async (diff: boolean) => {
       const snap = await bridge.call<{ url: string; documentId: string; text: string }>("snapshot", { ...p.diff as Params, tabId });
@@ -154,11 +167,11 @@ async function execute(bridge: FirefoxBridge, cmd: string, arg: string, p: Param
       if (step.action === "upload") step.files = await stageFiles(step.files, process.cwd(), chunk => bridge.call("stageFile", chunk));
       timeoutMs += (step.timeoutMs ?? 10_000) + Number(p.timeoutMs ?? 15_000);
     }
-    const result = await bridge.call<{ error?: string; steps: string[] }>("act", { tabId, steps, timeoutMs: p.timeoutMs }, { timeoutMs });
+    const result = await bridge.call<ActResult>("act", { tabId, steps, timeoutMs: p.timeoutMs }, { timeoutMs });
     if (result.error) throw new Error(result.error);
     if (!p.diff) return result;
     try { return { ...result, diff: await observe(true) }; }
-    catch (e) { throw new Error(`Action ran, but comparison failed: ${e}. Do not repeat the action.`); }
+    catch (e) { return { ...result, diff: null, diffError: e instanceof Error ? e.message : String(e) }; }
   }
   if (cmd === "screenshot") {
     const { dataUrl } = await bridge.call<{ dataUrl: string }>(cmd, { ...p, tabId });
@@ -166,6 +179,7 @@ async function execute(bridge: FirefoxBridge, cmd: string, arg: string, p: Param
     await writeFile(file, dataUrl.slice(dataUrl.indexOf(",") + 1), { encoding: "base64", mode: 0o600 });
     return { path: file };
   }
+  if (cmd === "extract") checkAttributeSupport(info, p.fields);
   if (cmd === "navigate" && p.url !== undefined) p.url = webUrl(String(p.url));
   const timeoutMs = Number(p.timeoutMs ?? 30_000) + 5000;
   const result = await bridge.call<{ status?: string }>(cmd, { ...p, tabId }, { timeoutMs });

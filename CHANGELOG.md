@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Read item and child attributes in `extract` alongside plain text.
+- End `act` with `wait.anyOf` to distinguish success, errors and dialogs in one request.
+- Get individual item refs inside focusable menus. Ignore the agent cursor even in direct CSS matches.
+- Scroll inside fixed-layout apps without guessing the list selector. The result reports the nested target and its offset.
+- Keep action results when a comparison region disappears. A failed comparison now returns `diffError` instead of failing the action.
+- Reject invalid CSS in disappearance checks. Zero-timeout waits check once; URL-only waits work on pages that block extensions.
+- Report disconnected Firefox sessions separately from missing add-on features.
+
 ## [0.3.2] - 2026-12-12
 
 ### Added

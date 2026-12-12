@@ -94,6 +94,48 @@ test("item fields are queried within each item; missing differs from empty", asy
   assert.deepEqual(result.v.items.map(item => item.fields), [{ title: "A", price: "" }, { title: "B", price: null }]);
 });
 
+test("mixed fields read raw item and child attributes without clipping URLs or losing empty values", async () => {
+  const url = `../track?id=${"a".repeat(300)}`;
+  const link = { innerText: "  Play  ", getAttribute: name => name === "href" ? url : null };
+  const image = { getAttribute: name => name === "src" ? "/cover.png" : null };
+  const item = {
+    querySelector: css => ({ a: link, img: image })[css] ?? null,
+    getAttribute: name => ({ "data-id": "  012  ", "data-цвет": "красный", "data-état": "actif", title: "" })[name] ?? null,
+  };
+  const p = page({ querySelectorAll: () => [item], createElement: () => element("div") });
+  p.load();
+  const request = { kind: "items", selector: ".card", maxTextChars: 4, fields: {
+    title: "a", link: { selector: "a", attr: "href" }, photo: { selector: "img", attr: "src" },
+    id: { attr: "data-id" }, empty: { selector: ":scope", attr: "title" },
+    colour: { attr: "data-цвет" }, state: { attr: "data-état" },
+    absentAttribute: { selector: "img", attr: "alt" }, absentNode: { selector: "time", attr: "datetime" },
+  } };
+  const result = await p.extract(request);
+  assert.deepEqual(result.v.items[0].fields, {
+    title: "Play", link: url, photo: "/cover.png", id: "  012  ", empty: "", absentAttribute: null, absentNode: null,
+    colour: "красный", state: "actif",
+  });
+  assert.equal(result.v.items[0].truncated, false);
+  for (const attr of ["", "data id", "data=id", "data/id", "data\tid", 'name"', "<x>"]) {
+    assert.match((await p.extract({ ...request, fields: { key: { attr } } })).e, /attribute name/);
+  }
+  item.type = "password";
+  assert.match((await p.extract({ ...request, fields: { key: { attr: "VALUE" } } })).e, /password/);
+});
+
+test("attribute size limits page at complete records or reject a single oversized item", async () => {
+  const items = [16000, 16000, 31000].map(len => ({ getAttribute: () => "a".repeat(len) }));
+  const p = page({ querySelectorAll: () => items, createElement: () => element("div") });
+  p.load();
+  const request = { kind: "items", selector: "a", fields: { link: { attr: "href" } } };
+  const first = (await p.extract(request)).v;
+  assert.equal(first.nextOffset, 1);
+  assert.equal(first.items[0].fields.link.length, 16000);
+  const second = (await p.extract({ ...request, offset: first.nextOffset })).v;
+  assert.equal(second.nextOffset, 2);
+  assert.match((await p.extract({ ...request, offset: second.nextOffset })).e, /Record 2 exceeds/);
+});
+
 function element(localName, ...children) {
   return {
     nodeType: 1, localName, isConnected: true, offsetWidth: 100,
@@ -101,6 +143,28 @@ function element(localName, ...children) {
     getAttribute: () => null, hasAttribute: () => false, querySelector: () => null,
   };
 }
+
+test("a focusable menu exposes its own ref and each visible item in both snapshot modes", () => {
+  function entry(name, role = "menuitem") {
+    const node = element("li", name);
+    node.innerText = name;
+    node.getAttribute = key => key === "role" ? role : null;
+    return node;
+  }
+  const hidden = entry("Hidden");
+  hidden.inert = true;
+  const menu = element("ul", entry("Плейлист"), element("li", entry("Синтез"), entry("Папка")), hidden);
+  menu.getAttribute = key => ({ role: "menu", tabindex: "0", "aria-label": "Создать" })[key] ?? null;
+  const p = page({ body: element("body", menu), documentElement: {} });
+  for (const mode of ["page", "interactive"]) {
+    const { text, refs } = p.snapshot({ mode });
+    assert.equal(refs, 4);
+    assert.deepEqual(text.match(/\[\d+\] \w+ "[^"]+"/g), [
+      '[1] menu "Создать"', '[2] menuitem "Плейлист"', '[3] menuitem "Синтез"', '[4] menuitem "Папка"',
+    ]);
+    assert.doesNotMatch(text, /Hidden/);
+  }
+});
 
 test("scoped snapshots expand editor blocks once, page through them and retain the compact preview elsewhere", () => {
   const long = "abc".repeat(100);

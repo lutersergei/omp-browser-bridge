@@ -120,8 +120,47 @@ When enabled, the following tools become active in `omp`:
 | `firefox_act` | `exec` | Batch clicks, typing, scrolling, waits, uploads and other interactions. Use `wait` with `selector` and `exactText` or `exactValue` to confirm a specific visible element. A timeout reports what was observed and does not retry the action. `press` takes `value`, not `key`. Synthetic events do not trigger native contenteditable editing: check the resulting text instead of assuming Backspace deleted it. `upload` accepts local paths (up to 50 MB per step) without page JavaScript. |
 | `firefox_eval` | `exec`<br>*(Requires popup opt-in)* | Execute async JavaScript within content script scope (`document`, `window`, and `page` = `window.wrappedJSObject` available). Disabled until "Allow page JavaScript" is toggled in the popup. |
 | `firefox_screenshot` | `read` (agent tabs)<br>`exec` (user tabs) | Capture the viewport, full page, or an element without moving the page (add-on 0.3.2+). |
-| `firefox_extract` | Same as reading the tab | Read a table (`kind:"table", selector:"article table", tableIndex:1` for the second match). Add-on 0.3.2+ reports `matchedTables` and zero-based `tableIndex` (default 0); `offset` pages rows within that table. `kind:"items"` reads text, not attributes, with fields like `{text:":scope",title:"h2"}`. `:scope` or `""` reads the item itself. Missing fields are `null`. |
+| `firefox_extract` | Same as reading the tab | Read a table (`kind:"table", selector:"article table", tableIndex:1` for the second match). Add-on 0.3.2+ reports `matchedTables` and zero-based `tableIndex` (default 0); `offset` pages rows within that table. `kind:"items"` accepts text selectors (`:scope` or `""` for the item itself) and, since 0.3.3, raw attribute fields. Missing fields are `null`. |
 | `firefox_download` | `exec` | Click an HTTP(S) download link by `ref` or `selector` and confirm the local path, size and status. For a button supply `expectedUrl`. Firefox does not identify the initiating tab; a missing source referrer, multiple matching downloads or a timeout cannot confirm success. Do not retry the click automatically. |
+
+### Reading cards and waiting for outcomes (0.3.3+)
+
+In `extract`, mix text selectors and raw HTML attributes in one request:
+
+```json
+{
+  "kind": "items",
+  "selector": ".card",
+  "fields": {
+    "name": "h2",
+    "id": { "attr": "data-id" },
+    "url": { "selector": "a", "attr": "href" },
+    "photo": { "selector": "img", "attr": "src" }
+  }
+}
+```
+
+Attribute fields use `getAttribute` on the item or first matching descendant. Relative URLs stay relative, empty values stay `""`, and `maxTextChars` applies only to text. Oversized records fail instead of returning partial URLs.
+
+End an `act` batch with a named wait when the next step depends on the result:
+
+```json
+{
+  "action": "wait",
+  "timeoutMs": 5000,
+  "anyOf": [
+    { "name": "error", "selector": "[role=alert]" },
+    { "name": "confirm", "selector": "[role=dialog]" },
+    { "name": "saved", "selector": "#status", "exactText": "Saved" }
+  ]
+}
+```
+
+Use 2-16 unique names and one shared timeout. The first currently matching condition in array order wins. `timeoutMs: 0` checks once without retrying. Put URL-only outcomes first when a redirect may lead to a page that blocks scripts. Invalid CSS is an error, not evidence that an element disappeared.
+
+Inspect `matched` before continuing: even an error message is a successful match. If the CLI can't read the comparison region after the action, it preserves the result and reports `diff: null` with `diffError`. Don't resubmit the form to recover a missing comparison.
+
+`scroll` prefers the page or specified container, including an explicit `overflow: hidden` target that can scroll programmatically. In fixed layouts it looks for a visible list in the visible main region or specified container, including shadow trees. `nested [N]` identifies the actual scroller; pass `ref:N` to keep using it. Reaching the end of a scrollable page does not switch lists.
 
 ### Example Prompt
 

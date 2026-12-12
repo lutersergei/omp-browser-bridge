@@ -194,6 +194,90 @@ test("content: textContentDeep extracts text across shadow boundaries", () => {
   assert.match(text, /Inside Shadow DOM/, "Includes shadow DOM text");
 });
 
+test("content: an invalid selector cannot win a gone wait, even in an alternative", async () => {
+  const { handle } = loadContent({
+    querySelector(selector) {
+      if (selector === "[") throw new SyntaxError("Invalid selector");
+      return null;
+    },
+    children: [], querySelectorAll: () => [],
+  });
+  const check = args => handle({ op: "check", args }, { id: "bridge" });
+  const invalid = { selector: "[", gone: true };
+  const missing = { name: "absent", selector: "#removed", gone: true };
+  assert.match((await check(invalid)).e, /Invalid selector/);
+  assert.match((await check({ anyOf: [{ name: "saved", ...invalid }, missing] })).e, /Invalid selector/);
+  assert.equal((await check(missing)).v, true);
+});
+
+test("content: wait alternatives return the first matching name, not the first observed value", async () => {
+  const status = { offsetWidth: 120, innerText: "Pending" };
+  const error = { offsetWidth: 0, offsetHeight: 0, getClientRects: () => [] };
+  const { handle } = loadContent({ querySelector: css => css === "#status" ? status : error });
+  const anyOf = [
+    { name: "error", selector: "#alert" },
+    { name: "saved", selector: "#status", exactText: "Saved" },
+  ];
+  const poll = async () => (await handle({ op: "check", args: { anyOf } }, { id: "bridge" })).v.matched;
+  assert.equal(await poll(), null);
+  status.innerText = " Saved ";
+  assert.equal(await poll(), "saved");
+  error.offsetWidth = 100;
+  assert.equal(await poll(), "error");
+});
+
+test("content: scroll finds a nested list in a fixed main but never switches away at a boundary", () => {
+  const win = { innerHeight: 400, innerWidth: 800, getComputedStyle: () => ({ overflowY: "auto" }) };
+  const page = { clientHeight: 400, scrollHeight: 400, scrollTop: 0 };
+  const list = { clientHeight: 200, scrollHeight: 800, scrollTop: 0 };
+  const main = {
+    offsetWidth: 800, clientHeight: 400, scrollHeight: 400, getBoundingClientRect: () => ({ left: 0, right: 800, top: 0, bottom: 400 }),
+    contains: node => node === list,
+  };
+  const hidden = { checkVisibility: () => false };
+  const doc = {
+    scrollingElement: page, defaultView: win, querySelector: () => main,
+    querySelectorAll: () => [hidden, main], elementFromPoint: () => list,
+  };
+  hidden.ownerDocument = doc;
+  for (const node of [main, page, list]) {
+    node.ownerDocument = doc;
+    node.scrollBy = ({ top }) => { node.scrollTop = Math.min(node.scrollHeight - node.clientHeight, node.scrollTop + top); };
+  }
+  const { act } = loadContent(doc, win);
+  const scroll = { action: "scroll", value: "100" };
+  assert.match(act(scroll), /nested \[1\] scrollY=100 of 800/);
+  assert.match(act({ ...scroll, selector: "main" }), /nested \[1\] scrollY=200/);
+  assert.equal(page.scrollTop, 0);
+  page.scrollHeight = 600;
+  page.scrollTop = 200;
+  assert.match(act(scroll), /^scrollY=200 of 600/);
+  assert.equal(list.scrollTop, 200);
+});
+
+test("content: auto-scroll reaches a shadow list, but explicit overflow:hidden scrolls its own box", () => {
+  const win = { innerHeight: 500, innerWidth: 800, getComputedStyle: node => ({ overflowY: node.overflow }) };
+  const doc = { defaultView: win, scrollingElement: { scrollHeight: 500 }, elementFromPoint: () => null };
+  function box(overflow) {
+    return {
+      ownerDocument: doc, scrollTop: 0, clientHeight: 200, scrollHeight: 800, offsetWidth: 100,
+      overflow, children: [], getAttribute: () => null, hasAttribute: () => false,
+      getBoundingClientRect: () => ({ left: 0, right: 800, top: 0, bottom: 200 }),
+      scrollBy({ top }) { this.scrollTop += top; },
+    };
+  }
+  const main = box("hidden");
+  const list = box("auto");
+  main.children.push({ children: [], shadowRoot: { children: [list] } });
+  doc.querySelectorAll = () => [main];
+  doc.querySelector = () => main;
+  const { act } = loadContent(doc, win);
+  act({ action: "scroll", value: "80" });
+  assert.deepEqual([main.scrollTop, list.scrollTop], [0, 80]);
+  act({ action: "scroll", selector: "main", value: "123" });
+  assert.deepEqual([main.scrollTop, list.scrollTop], [123, 80]);
+});
+
 test("content: rectOf accumulates enclosing iframe bounding rects and border/padding", () => {
   // Simulate top-level window and iframe hierarchy
   const topWindow = {

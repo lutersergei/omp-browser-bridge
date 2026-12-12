@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { FirefoxBridge, getSocketDir } from "./client.ts";
-import { actions, checkTableResult, validateSteps } from "./arguments.mjs";
+import { actions, checkAttributeSupport, checkTableResult, checkWaitSupport, validateSteps } from "./arguments.mjs";
 import { SnapshotHistory } from "./snapshot-diff.mjs";
 import { findMatchingTab, TabSelection } from "./tab-target.mjs";
 import { checkHostStatus, installHost, uninstallHost } from "../scripts/install-host.mjs";
@@ -25,6 +25,8 @@ interface PingResult {
   paused: boolean;
   tabHandoff?: boolean;
   exactWait?: boolean;
+  waitAnyOf?: boolean;
+  extractAttributes?: boolean;
   userAgent?: string;
 }
 
@@ -40,8 +42,9 @@ interface Snapshot {
   scroll: { y: number; height: number; viewport: number };
 }
 
-interface ActResult {
+export interface ActResult {
   steps: string[];
+  matched?: string;
   error?: string;
   tab: TabInfo;
 }
@@ -145,11 +148,9 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     return bridge && !bridge.closed && id !== undefined && agentTabs.has(id) ? "read" : "exec";
   }
 
-  let supportsExactWait = false;
   function clearSelection() {
     selection.replace(undefined);
     browserInfo = undefined;
-    supportsExactWait = false;
     agentTabs.clear();
     history.clear();
   }
@@ -210,7 +211,6 @@ export default function firefoxExtension(pi: ExtensionAPI) {
         }
         if (bridge !== b || b.closed) throw new Error("Firefox bridge disconnected while connecting");
         browserInfo = info;
-        supportsExactWait = info.exactWait === true;
         clearTimeout(reconnectTimer);
         reconnectTimer = undefined;
         active.ctx.ui.setStatus(STATUS_KEY, info.paused ? "firefox: paused" : "firefox: on");
@@ -224,6 +224,15 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     });
     connecting = next;
     return next;
+  }
+
+  async function tabCapabilities(): Promise<PingResult> {
+    // A reconnect publishes the socket before ping and session registration finish.
+    if (connecting) await connecting;
+    if (!bridge || bridge.closed || !browserInfo) {
+      throw new Error("Firefox disconnected. List tabs again before using a tab ID.");
+    }
+    return browserInfo;
   }
 
   async function rpc<T>(method: string, params: Record<string, unknown>, signal?: AbortSignal, timeoutMs?: number): Promise<T> {
@@ -552,14 +561,24 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     },
   });
 
+  const waitCondition = {
+    selector: z.string().optional(),
+    frameSelector: z.string().optional().describe("CSS selector of an iframe containing the target selector"),
+    text: z.string().optional().describe("wait: document text substring"),
+    exactText: z.string().optional().describe("wait: exact visible element text (trimmed); requires selector"),
+    exactValue: z.string().optional().describe("wait: exact element value, including empty string; requires selector"),
+    url: z.string().optional().describe("wait: URL substring"),
+    gone: z.boolean().optional().describe("wait: until selector/text disappears"),
+  };
+
   pi.registerTool({
     name: "firefox_act",
     label: "Firefox Act",
     description:
       "Run one or more UI steps on a Firefox page in order (batch steps like fill→fill→click in one call). Target elements by snapshot `ref` or CSS `selector`. " +
       "Actions: click, dblclick, hover, focus, fill (replace text), type (append keystrokes), press (use value, not key: Enter, Tab, Escape, Control+a; defaults to focused element; synthetic Backspace does not natively edit contenteditable), " +
-      "select (<select>; value = option text/value), check, uncheck, submit (enclosing form), scroll (value: up|down|top|bottom|pixels; page or element), " +
-      "wait (selector/text to appear, or gone:true to disappear, or url substring), " +
+      "select (<select>; value = option text/value), check, uncheck, submit (enclosing form), scroll (up|down|top|bottom|pixels; fixed pages and containers fall back to a visible nested list), " +
+      "wait (selector/text, gone:true, url, or a final anyOf of named alternatives). Check matched before deciding what to do next: matching an error is not success. " +
       "upload (files: local paths, relative to the working directory; target a file input, its label, or a container holding one — hidden inputs work, " +
       "e.g. selector 'input[type=file]'; no page JavaScript needed). Stops at the first failing step. " +
       "Events are synthetic (isTrusted=false). Confirm with the user before purchases, sends, posts, deletions, uploading private files, or other consequential submits.",
@@ -570,14 +589,10 @@ export default function firefoxExtension(pi: ExtensionAPI) {
           z.strictObject({
             action: z.enum(actions),
             ref: z.number().int().optional(),
-            selector: z.string().optional(),
-            frameSelector: z.string().optional().describe("CSS selector of an iframe containing the target selector"),
+            ...waitCondition,
             value: z.string().optional(),
-            text: z.string().optional().describe("wait: text to appear"),
-            exactText: z.string().optional().describe("wait: exact visible element text (trimmed); requires selector"),
-            exactValue: z.string().optional().describe("wait: exact element value, including empty string; requires selector"),
-            url: z.string().optional().describe("wait: URL substring"),
-            gone: z.boolean().optional().describe("wait: until selector/text disappears"),
+            anyOf: z.array(z.strictObject({ name: z.string().min(1).max(64), ...waitCondition })).min(2).max(16).optional()
+              .describe("Last wait only: 2-16 uniquely named conditions sharing timeoutMs. First match in array order wins. Do not mix with other conditions."),
             files: z.array(z.string()).optional().describe("upload: local file paths"),
             timeoutMs: z.number().int().optional().describe("wait timeout (default 10000)"),
           }),
@@ -592,10 +607,7 @@ export default function firefoxExtension(pi: ExtensionAPI) {
       const revision = selection.revision;
       const id = requireTab(params.tabId);
       validateSteps(params.steps);
-      if (params.steps.some(step => step.exactText !== undefined || step.exactValue !== undefined)) {
-        await getBridge();
-        if (!supportsExactWait) throw new Error("Update the Firefox add-on to use exact waits");
-      }
+      checkWaitSupport(await tabCapabilities(), params.steps);
       const steps = [];
       for (const step of params.steps) {
         if (step.action === "upload") {
@@ -620,7 +632,7 @@ export default function firefoxExtension(pi: ExtensionAPI) {
         body += `\nnow: ${JSON.stringify(cleanTitle)} ${cleanUrl}`;
         if (res.error) body += "\n(take a new snapshot if refs went stale)";
       }
-      return text(body, { tabId: id, error: res.error ?? null });
+      return text(body, { tabId: id, error: res.error ?? null, matched: res.matched });
     },
   });
 
@@ -694,18 +706,21 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     label: "Firefox Extract",
     description:
       "Read structured data without page JavaScript. kind 'table' reports matchedTables and selects a zero-based tableIndex, preserving headers, empty cells, row groups and spans. " +
-      "kind 'items' reads text only, not attributes: fields maps names to CSS selectors within each item (':scope' or '' for the item itself; missing fields are null). " +
+      "kind 'items': fields maps names to CSS selectors for text (':scope' or '' for self) or {selector:'a',attr:'href'} for raw HTML attributes. Omit selector for an attribute on the item. Missing fields are null; URLs can be relative. " +
       "Follow nextOffset for more rows or items. A truncated row or item has clipped text or omitted cells.",
     parameters: z.strictObject({
       tabId,
       kind: z.enum(["table", "items"]),
       tableIndex: z.number().int().min(0).optional().describe("For table only: zero-based match in DOM order (default 0); independent of row offset"),
       selector: z.string().min(1).max(1000).describe("CSS selector for the table or for each repeated item"),
-      fields: z.record(z.string().min(1).max(32), z.string().max(1000)).optional().describe("For items: up to 16 names mapped to CSS selectors; :scope or empty string reads the item itself"),
+      fields: z.record(z.string().min(1).max(32), z.union([
+        z.string().max(1000),
+        z.strictObject({ selector: z.string().max(1000).optional(), attr: z.string().min(1) }),
+      ])).optional().describe("For items: up to 16 text selectors or attribute descriptors, e.g. {id:{attr:'data-id'},photo:{selector:'img',attr:'src'}}"),
       frameSelector: z.string().min(1).max(1000).optional().describe("CSS selector of a same-origin iframe to read within"),
       offset: z.number().int().min(0).optional().describe("Zero-based row or item offset"),
       limit: z.number().int().min(1).max(100).optional().describe("Rows or items per page (default 25)"),
-      maxTextChars: z.number().int().min(1).max(256).optional().describe("Character limit per cell or field (default 160)"),
+      maxTextChars: z.number().int().min(1).max(256).optional().describe("Character limit per cell or text field (default 160); attributes are not clipped"),
     }),
     defaultInactive: true,
     approval: (args: unknown) => {
@@ -716,6 +731,7 @@ export default function firefoxExtension(pi: ExtensionAPI) {
       const revision = selection.revision;
       const id = requireTab(params.tabId);
       if (params.kind !== "table" && params.tableIndex !== undefined) throw new Error("tableIndex requires kind table");
+      checkAttributeSupport(await tabCapabilities(), params.fields);
       const result = await rpc<{ nextOffset: number | null; tableIndex?: number }>("extract", { ...params, tabId: id }, signal);
       checkTableResult(params, result);
       selection.setFromTool(id, revision);

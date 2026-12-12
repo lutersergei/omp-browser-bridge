@@ -52,7 +52,10 @@
         truncated = false;
         const record = read(nodes[i], i);
         const size = JSON.stringify(record).length + 1;
-        if (size > remaining) break;
+        if (size > remaining) {
+          if (!records.length) throw new Error(`Record ${i} exceeds the page budget; request fewer or smaller fields`);
+          break;
+        }
         remaining -= size;
         records.push(record);
       }
@@ -107,17 +110,30 @@
       const entries = Object.entries(fields);
       if (entries.length < 1 || entries.length > 16) throw new Error("items requires 1 to 16 fields");
       const probe = root.createElement("div");
-      for (const [name, field] of entries) {
+      const columns = entries.map(([name, field]) => {
         if (!name.trim() || name.length > 32) throw new Error("Field names must contain 1 to 32 characters");
-        if (!isSelf(field)) probe.querySelector(selector(field, `Field ${name}`));
-      }
+        const text = typeof field === "string";
+        const css = text ? field : (field?.selector === undefined ? ":scope" : field.selector);
+        const attr = text ? undefined : field?.attr;
+        if (!text && (typeof attr !== "string" || !attr || /[\p{Cc} "'<>/=]/u.test(attr))) {
+          throw new Error(`Field ${name} requires a valid attribute name`);
+        }
+        if (!isSelf(css)) probe.querySelector(selector(css, `Field ${name}`));
+        return { name, css, attr };
+      });
       const nodes = root.querySelectorAll(target);
       const items = Array.prototype.some.call(nodes, isOverlay) ? Array.prototype.filter.call(nodes, node => !isOverlay(node)) : nodes;
       return page(items, "items", (item, index) => {
         const values = Object.create(null);
-        for (const [name, field] of entries) {
-          const match = isSelf(field) ? item : item.querySelector(field);
-          values[name] = match && !isOverlay(match) ? readText(match) : null;
+        for (const { name, css, attr } of columns) {
+          const match = isSelf(css) ? item : item.querySelector(css);
+          if (!match || isOverlay(match)) values[name] = null;
+          else if (!attr) values[name] = readText(match);
+          else {
+            if (match.type === "password" && attr.toLowerCase() === "value") throw new Error("Cannot inspect password values");
+            // Keep relative URLs, whitespace and empty attributes intact. Never return a clipped URL.
+            values[name] = match.getAttribute(attr);
+          }
         }
         return { index, fields: values, truncated };
       });
