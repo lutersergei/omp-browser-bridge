@@ -81,43 +81,15 @@ test("content: frame resolution inside target iframe", () => {
   // Fails with non-matching selector
   assert.throws(() => resolve({ selector: "#missing" }), /No element matches selector #missing/);
 });
+function loadContent(document = {}, window = {}) {
+  let handle;
+  const browser = { runtime: { id: "bridge", onMessage: { addListener: fn => { handle = fn; } } } };
+  runInNewContext(readFileSync(new URL("../firefox/content.js", import.meta.url), "utf8"), { document, window, browser });
+  return { ...window.__omp, handle };
+}
+
 test("content: querySelectorDeep resolves elements in open and closed shadow roots", () => {
-  function querySelectorDeep(root, selector) {
-    if (!root) return null;
-    try {
-      const found = root.querySelector(selector);
-      if (found) return found;
-    } catch {}
-
-    function search(node) {
-      const shadow = node.openOrClosedShadowRoot || node.shadowRoot;
-      if (shadow) {
-        try {
-          const match = shadow.querySelector(selector);
-          if (match) return match;
-        } catch {}
-        for (const child of shadow.children) {
-          const res = search(child);
-          if (res) return res;
-        }
-      }
-      for (const child of node.children) {
-        const res = search(child);
-        if (res) return res;
-      }
-      return null;
-    }
-
-    if (root.nodeType === 9 || root.nodeType === 11) {
-      for (const child of root.children) {
-        const res = search(child);
-        if (res) return res;
-      }
-      return null;
-    }
-    return search(root);
-  }
-
+  const { querySelectorDeep } = loadContent();
   const innerBtn = { localName: "button", id: "shadow-btn", children: [] };
   const shadowDom = {
     children: [innerBtn],
@@ -158,6 +130,26 @@ test("content: querySelectorDeep resolves elements in open and closed shadow roo
   };
   const foundStd = querySelectorDeep(doc2, "#std-input");
   assert.equal(foundStd, innerInput, "Should locate element inside standard shadowRoot");
+});
+
+test("content: selectors skip the cursor host without masking later page or shadow matches", () => {
+  const { querySelectorDeep } = loadContent();
+  const overlay = {
+    hasAttribute: name => name === "data-omp-agent-overlay",
+    openOrClosedShadowRoot: { querySelector: () => ({ localName: "svg" }), children: [] },
+    children: [],
+  };
+  const pageDiv = { localName: "div", children: [] };
+  const scope = {
+    children: [overlay, pageDiv],
+    querySelector: selector => selector === "svg" ? null : overlay,
+    querySelectorAll: selector => selector === "div" ? [overlay, pageDiv] : [overlay],
+  };
+  for (const root of [scope, { querySelector: () => null, shadowRoot: scope, children: [] }]) {
+    assert.equal(querySelectorDeep(root, "[data-omp-agent-overlay]"), null);
+    assert.equal(querySelectorDeep(root, "svg"), null);
+    assert.equal(querySelectorDeep(root, "div"), pageDiv);
+  }
 });
 
 test("content: textContentDeep extracts text across shadow boundaries", () => {
@@ -241,10 +233,7 @@ test("content: rectOf accumulates enclosing iframe bounding rects and border/pad
 
   topWindow.getComputedStyle = getComputedStyle;
   iframeEl.ownerDocument = { defaultView: topWindow };
-  const document = { querySelector: () => targetEl };
-  let handle;
-  const browser = { runtime: { id: "bridge", onMessage: { addListener: fn => { handle = fn; } } } };
-  runInNewContext(readFileSync(new URL("../firefox/content.js", import.meta.url), "utf8"), { document, window: topWindow, browser });
+  const { handle } = loadContent({ querySelector: () => targetEl }, topWindow);
   return handle({ op: "prepareCrop", args: { selector: "#target" } }, { id: "bridge" }).then(({ ok, v, e }) => {
     assert.equal(ok, true, e);
     assert.deepEqual({ ...v.rect }, { x: 172, y: 316, width: 120, height: 40 });

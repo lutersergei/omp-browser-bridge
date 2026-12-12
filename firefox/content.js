@@ -201,20 +201,29 @@
   const isOverlay = node => node.hasAttribute?.("data-omp-agent-overlay");
 
   function querySelectorDeep(root, selector) {
-    if (!root) return null;
-    try {
-      const found = root.querySelector(selector);
-      if (found) return found;
-    } catch {}
+    if (!root || isOverlay(root)) return null;
+
+    function firstMatch(scope) {
+      try {
+        const found = scope.querySelector(selector);
+        if (!found || !isOverlay(found)) return found;
+        // Only scan all matches when the cursor masks a real page element.
+        for (const el of scope.querySelectorAll(selector)) {
+          if (!isOverlay(el)) return el;
+        }
+      } catch {}
+      return null;
+    }
+
+    const found = firstMatch(root);
+    if (found) return found;
 
     function search(node) {
       if (isOverlay(node)) return null;
       const shadow = node.openOrClosedShadowRoot || node.shadowRoot;
       if (shadow) {
-        try {
-          const match = shadow.querySelector(selector);
-          if (match) return match;
-        } catch {}
+        const match = firstMatch(shadow);
+        if (match) return match;
         for (const child of shadow.children) {
           const res = search(child);
           if (res) return res;
