@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
+import { webcrypto } from "node:crypto";
 
 test("content: container with tabindex and interactive children is not treated as a leaf interactive element", () => {
   const CONTAINER_TAGS = new Set(["div", "section", "article", "main", "aside", "header", "footer", "nav", "form", "fieldset"]);
@@ -81,10 +82,12 @@ test("content: frame resolution inside target iframe", () => {
   // Fails with non-matching selector
   assert.throws(() => resolve({ selector: "#missing" }), /No element matches selector #missing/);
 });
-function loadContent(document = {}, window = {}) {
+function loadContent(document = {}, window = {}, globals = {}) {
   let handle;
   const browser = { runtime: { id: "bridge", onMessage: { addListener: fn => { handle = fn; } } } };
-  runInNewContext(readFileSync(new URL("../firefox/content.js", import.meta.url), "utf8"), { document, window, browser });
+  runInNewContext(readFileSync(new URL("../firefox/content.js", import.meta.url), "utf8"), {
+    document, window, browser, URL, crypto: webcrypto, location: { href: "https://example.test/" }, ...globals,
+  });
   return { ...window.__omp, handle };
 }
 
@@ -210,6 +213,98 @@ test("content: an invalid selector cannot win a gone wait, even in an alternativ
   assert.equal((await check(missing)).v, true);
 });
 
+test("content: a mixed wait does not inspect a document from a different URL", async () => {
+  const location = { href: "https://example.test/next" };
+  let queries = 0;
+  const { handle } = loadContent({ querySelector: () => { queries++; return { offsetWidth: 100 }; } }, {}, { location });
+  const poll = args => handle({ op: "check", args }, { id: "bridge" });
+  const condition = { name: "ready", selector: "#ready" };
+  const expectedUrl = "https://example.test/previous";
+  for (const args of [condition, { anyOf: [condition] }]) {
+    const result = await poll({ ...args, expectedUrl });
+    assert.equal(result.ok, true);
+    assert.deepEqual({ ...result.v }, { stale: true });
+  }
+  assert.equal(queries, 0);
+
+  location.href = expectedUrl;
+  assert.equal((await poll({ anyOf: [condition], expectedUrl })).v.matched, "ready");
+  assert.equal((await poll(condition)).v, true);
+});
+
+test("content: a gone wait can observe frame removal but not invalid CSS or denied frame access", async () => {
+  const shown = { offsetWidth: 100 };
+  let frame = { contentDocument: { querySelector: () => shown } };
+  const { handle } = loadContent({
+    querySelector(selector) {
+      if (selector === "[") throw new SyntaxError("Invalid selector");
+      if (selector === "#frame") return frame;
+      if (selector === "#status") return shown;
+      return null;
+    },
+  });
+  const poll = args => handle({ op: "check", args }, { id: "bridge" });
+  const gone = { name: "removed", frameSelector: "#frame", selector: "#item", gone: true };
+  const fallback = { name: "ready", selector: "#status" };
+  const any = c => poll({ anyOf: [c, fallback] });
+
+  assert.equal((await poll(gone)).v, false);
+  assert.equal((await any(gone)).v.matched, "ready");
+
+  frame = null;
+  assert.equal((await poll(gone)).v, true);
+  assert.equal((await any(gone)).v.matched, "removed");
+  assert.equal((await any({ ...gone, gone: false })).v.matched, "ready");
+  for (const invalid of [{ ...gone, selector: "[" }, { ...gone, frameSelector: "[" }]) {
+    assert.match((await poll(invalid)).e, /Invalid selector/);
+    assert.match((await any(invalid)).e, /Invalid selector/);
+  }
+
+  for (const inaccessible of [{ contentDocument: null }, { get contentDocument() { throw new Error("Permission denied"); } }]) {
+    frame = inaccessible;
+    assert.match((await poll(gone)).e, /Cannot access frame document.*cross-origin/);
+    assert.match((await any(gone)).e, /Cannot access frame document.*cross-origin/);
+  }
+});
+
+test("content: exact text rejects hidden display:contents but snapshots still traverse boxed children", async () => {
+  const window = {
+    getComputedStyle: el => ({ display: "block", visibility: "visible", opacity: "1", ...el.css }),
+  };
+  const document = { defaultView: window, documentElement: {} };
+  function element(localName, ...childNodes) {
+    const el = {
+      nodeType: 1, localName, childNodes, ownerDocument: document, css: {},
+      getAttribute: () => null, hasAttribute: () => false,
+      checkVisibility() { return this.css.display !== "contents"; },
+    };
+    for (const child of childNodes) if (child.nodeType === 1) child.parentElement = el;
+    return el;
+  }
+  const child = element("span", { nodeType: 3, data: "Child" });
+  const contents = element("div", { nodeType: 3, data: "Ready " }, child);
+  contents.css.display = "contents";
+  contents.innerText = "Ready Child";
+  const wrapper = element("section", contents);
+  document.body = element("body", wrapper);
+  document.querySelector = () => contents;
+  const { handle, snapshot } = loadContent(document, window);
+  const poll = async () => (await handle({
+    op: "check", args: { selector: "#contents", exactText: "Ready Child" },
+  }, { id: "bridge" })).v;
+
+  assert.equal((await poll()).matches, true);
+  assert.equal(snapshot().text, "Ready Child");
+  contents.css.visibility = "hidden";
+  assert.deepEqual({ ...await poll() }, { matches: false, observed: "hidden" });
+  assert.equal(snapshot().text, "Child");
+  contents.css.visibility = "visible";
+  for (const css of [{ display: "none" }, { opacity: "0" }, { contentVisibility: "hidden" }]) {
+    wrapper.css = css;
+    assert.deepEqual({ ...await poll() }, { matches: false, observed: "hidden" });
+  }
+});
+
 test("content: wait alternatives return the first matching name, not the first observed value", async () => {
   const status = { offsetWidth: 120, innerText: "Pending" };
   const error = { offsetWidth: 0, offsetHeight: 0, getClientRects: () => [] };
@@ -229,7 +324,7 @@ test("content: wait alternatives return the first matching name, not the first o
 test("content: scroll finds a nested list in a fixed main but never switches away at a boundary", () => {
   const win = { innerHeight: 400, innerWidth: 800, getComputedStyle: () => ({ overflowY: "auto" }) };
   const page = { clientHeight: 400, scrollHeight: 400, scrollTop: 0 };
-  const list = { clientHeight: 200, scrollHeight: 800, scrollTop: 0 };
+  const list = { offsetWidth: 800, clientHeight: 200, scrollHeight: 800, scrollTop: 0 };
   const main = {
     offsetWidth: 800, clientHeight: 400, scrollHeight: 400, getBoundingClientRect: () => ({ left: 0, right: 800, top: 0, bottom: 400 }),
     contains: node => node === list,
@@ -276,6 +371,78 @@ test("content: auto-scroll reaches a shadow list, but explicit overflow:hidden s
   assert.deepEqual([main.scrollTop, list.scrollTop], [0, 80]);
   act({ action: "scroll", selector: "main", value: "123" });
   assert.deepEqual([main.scrollTop, list.scrollTop], [123, 80]);
+});
+
+test("content: scroll fallback ranks the visible area inside both ordinary and shadow clip ancestors", () => {
+  const win = { innerHeight: 500, innerWidth: 800, getComputedStyle: el => ({ ...el.css }) };
+  const doc = {
+    defaultView: win, scrollingElement: { scrollHeight: 500 }, elementFromPoint: () => null,
+  };
+  function box([left, top, right, bottom], css, ...children) {
+    const el = {
+      ownerDocument: doc, css, children, offsetWidth: right - left, clientWidth: right - left,
+      clientHeight: bottom - top, clientLeft: 0, clientTop: 0,
+      scrollHeight: css.overflowY === "auto" ? 800 : bottom - top, scrollTop: 0,
+      getBoundingClientRect: () => ({ left, top, right, bottom }),
+      scrollBy({ top }) { this.scrollTop += top; },
+      getAttribute: () => null, hasAttribute: () => false,
+    };
+    for (const child of children) child.parentElement = el;
+    return el;
+  }
+  const fullyClipped = box([0, 100, 800, 500], { overflowY: "auto" });
+  const verticalClip = box([0, 0, 800, 100], { overflowY: "clip" }, fullyClipped);
+  const partlyClipped = box([0, 0, 800, 350], { overflowY: "auto" });
+  const host = box([0, 0, 20, 350], { overflowX: "hidden" });
+  host.shadowRoot = { host, children: [partlyClipped] };
+  partlyClipped.getRootNode = () => host.shadowRoot;
+  const visible = box([0, 0, 240, 100], { overflowY: "auto" });
+  const main = box([0, 0, 800, 500], {}, verticalClip, host, visible);
+  doc.querySelectorAll = () => [main];
+  doc.querySelector = () => fullyClipped;
+  const { act } = loadContent(doc, win);
+  const scroll = { action: "scroll", value: "80" };
+
+  act(scroll);
+  assert.deepEqual([fullyClipped.scrollTop, partlyClipped.scrollTop, visible.scrollTop], [0, 0, 80]);
+  main.children.pop();
+  act(scroll);
+  assert.deepEqual([fullyClipped.scrollTop, partlyClipped.scrollTop], [0, 80]);
+  act({ ...scroll, selector: "#fully-clipped" });
+  assert.equal(fullyClipped.scrollTop, 80);
+});
+
+test("content: a download link with an empty href resolves against the document base URL", async () => {
+  class MouseEvent {}
+  class PointerEvent extends MouseEvent {}
+  const window = { MouseEvent, PointerEvent };
+  const document = { defaultView: window, URL: "https://example.test/view", baseURI: "https://example.test/files/report?last=1#anchor" };
+  let href = "";
+  let clicks = 0;
+  const link = {
+    ownerDocument: document,
+    matches: () => href !== null,
+    getAttribute: () => href,
+    getRootNode: () => document,
+    scrollIntoView() {},
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 10, height: 10 }),
+    dispatchEvent() {},
+    click() { clicks++; },
+  };
+  document.querySelector = () => link;
+  const { handle } = loadContent(document, window, { PointerEvent });
+  const download = () => handle({
+    op: "clickDownload", args: { selector: "#download", deadlineAt: Number.MAX_SAFE_INTEGER },
+  }, { id: "bridge" });
+  const linked = await download();
+  assert.equal(linked.ok, true, linked.e);
+  assert.equal(linked.v.documentUrl, document.URL);
+  assert.equal(linked.v.expectedUrl, "https://example.test/files/report?last=1");
+  assert.equal(clicks, 1);
+
+  href = null;
+  assert.match((await download()).e, /Provide expectedUrl/);
+  assert.equal(clicks, 1);
 });
 
 test("content: rectOf accumulates enclosing iframe bounding rects and border/padding", () => {

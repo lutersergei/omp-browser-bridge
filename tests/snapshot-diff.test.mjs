@@ -18,3 +18,18 @@ test('reload at the same URL and another region never expose stale rows', () => 
   assert.equal(h.observe('history', snap('more', 'b'), true), 'New snapshot baseline:\nmore');
   assert.match(h.observe('orders', snap('new patient', 'b'), true), /No changes/);
 });
+
+test('an oversized diff falls back to the full window when it fits', () => {
+  const h = new SnapshotHistory();
+  h.observe('orders', snap('old order'), false, 12);
+  assert.equal(h.observe('orders', snap('new order'), true, 12), 'new order');
+  assert.match(h.observe('orders', snap('new order'), true, 80), /No changes/);
+});
+
+test('a window that cannot be fully delivered never replaces its previous baseline', () => {
+  const h = new SnapshotHistory();
+  h.observe('orders', snap('old order'), false, 12);
+  assert.equal(h.observe('orders', snap('received order'), true, 12), 'received order');
+  assert.equal(h.observe('orders', snap('received order'), true, 12), 'received order');
+  assert.equal(h.observe('orders', snap('received order'), true, 80), '- 1: old order\n+ 1: received order');
+});

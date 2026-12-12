@@ -17,6 +17,20 @@ test("misspelled keys report the failing command or nested step and the supporte
   ]) assert.throws(() => validateOptions(command, options), expected);
 });
 
+test("explicit clearing is valid, but missing input and invalid timers cannot reach the bridge", () => {
+  const fill = { action: "fill", selector: "#name" };
+  const clear = { ...fill, value: "" };
+  const budget = validateOptions("act", { steps: [clear], timeoutMs: 0 });
+  assert.ok(Number.isSafeInteger(budget) && budget > 0);
+  for (const value of [undefined, null, false, 42]) {
+    assert.throws(() => validateOptions("act", { steps: [{ ...fill, value }] }), /fill needs value/);
+  }
+  for (const timeoutMs of ["5s", null, -1, 0.1, 2 ** 31, 2 ** 31 - 1]) {
+    assert.throws(() => validateOptions("act", { steps: [clear], timeoutMs }), /timeoutMs/);
+    assert.throws(() => validateOptions("navigate", { url: "https://example.test", timeoutMs }), /timeoutMs/);
+  }
+});
+
 test("reject invalid alternatives before running the first click", () => {
   const click = { action: "click", selector: "#send" };
   const saved = { name: "saved", selector: "#status", exactText: "OK" };

@@ -51,9 +51,9 @@
       for (let i = offset; i < end; i++) {
         truncated = false;
         const record = read(nodes[i], i);
-        const size = JSON.stringify(record).length + 1;
+        const size = record === null ? Infinity : JSON.stringify(record).length + 1;
         if (size > remaining) {
-          if (!records.length) throw new Error(`Record ${i} exceeds the page budget; request fewer or smaller fields`);
+          if (!records.length) throw new Error(`Record ${i} exceeds the page budget${kind === "items" ? "; request fewer or smaller fields" : ""}`);
           break;
         }
         remaining -= size;
@@ -80,6 +80,7 @@
       const result = page(table.rows, "rows", (row, index) => {
         const cells = [];
         let remaining = PAGE_CHARS - 256;
+        let attributeChars = 0;
         for (const cell of row.cells) {
           const parsed = {
             text: readText(cell),
@@ -87,14 +88,18 @@
             rowSpan: cell.rowSpan,
             colSpan: cell.colSpan,
           };
-          for (const name of ["id", "scope", "headers"]) {
-            const value = cell.getAttribute(name);
-            if (value !== null) parsed[name] = clip(value);
-          }
           remaining -= JSON.stringify(parsed).length + 1;
           if (remaining < 0) {
             truncated = true;
             break;
+          }
+          // Preserve header associations intact. An oversized record must page or fail, not lose cells.
+          for (const name of ["id", "scope", "headers"]) {
+            const value = cell.getAttribute(name);
+            if (value === null) continue;
+            attributeChars += value.length;
+            if (attributeChars > PAGE_CHARS) return null;
+            parsed[name] = value;
           }
           cells.push(parsed);
         }

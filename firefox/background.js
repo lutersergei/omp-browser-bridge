@@ -1,4 +1,7 @@
 // Persistent background page: holds the native-messaging port to the omp host and executes requests.
+import { confirmClickDownload } from "./downloads.js";
+import { checkKeys, validateSteps } from "./steps.js";
+
 const HOST_NAME = "omp_firefox";
 const VERSION = browser.runtime.getManifest().version;
 
@@ -492,7 +495,11 @@ function isNavigatingAction(step) {
 // Optimistically attempts tabs.sendMessage first (sub-millisecond when content.js is already running),
 // only falling back to tabs.executeScript if the receiving end is not yet connected.
 async function sendTab(tabId, op, args, timeoutMs = 15000) {
-  const send = () => browser.tabs.sendMessage(tabId, { op, args, showCursor: op === "act" && showCursor && !paused }, { frameId: 0 });
+  const send = () => {
+    // Injection may have yielded to Pause. Cleanup must still restore the user's scroll position.
+    if (paused && op !== "restoreCrop") throw new Error(PAUSE_ERROR);
+    return browser.tabs.sendMessage(tabId, { op, args, showCursor: op === "act" && showCursor }, { frameId: 0 });
+  };
   const run = async () => {
     try {
       return await send();
@@ -525,10 +532,6 @@ function takeStaged(ids) {
 }
 
 async function runActSteps(tabId, steps, timeoutMs, owner) {
-  // Native clients can submit batches directly. Reject these before the first side effect.
-  if (steps.some((step, i) => step.anyOf !== undefined && (step.action !== "wait" || i !== steps.length - 1))) {
-    throw new Error("wait with anyOf must be the last step");
-  }
   const done = [];
   let matched;
   for (const [i, step] of steps.entries()) {
@@ -766,17 +769,14 @@ async function matchAlternatives(tabId, conditions, currentUrl) {
     }
   }
   if (!candidates.length) return fallback;
-  const result = await sendTab(tabId, "check", { anyOf: candidates }, 3000);
-  return result.matched ?? fallback;
+  const result = await sendTab(tabId, "check", { anyOf: candidates, expectedUrl: currentUrl }, 3000);
+  // A redirect invalidates the URL fallback as well as the filtered DOM candidates.
+  return result.stale ? undefined : result.matched ?? fallback;
 }
 
 async function waitFor(tabId, { selector, text, exactText, exactValue, url, gone, frameSelector, anyOf, timeoutMs = 10000 }) {
   const expected = exactValue ?? exactText;
-  if (expected !== undefined && (!selector || text !== undefined || gone || (exactText !== undefined && exactValue !== undefined))) {
-    throw new Error("Exact wait requires a selector and one of exactText/exactValue; do not combine it with text or gone");
-  }
   let observed = "not checked";
-  if (!anyOf && !selector && !text && !url) throw new Error("wait needs selector, text, or url");
   const needsUrl = url || anyOf?.some(c => c.url);
   const deadline = Date.now() + timeoutMs;
   let pollDelay = 40;
@@ -790,9 +790,11 @@ async function waitFor(tabId, { selector, text, exactText, exactValue, url, gone
         if (matched !== undefined) return matched;
       } else if (!url || currentUrl.includes(url) !== !!gone) {
         if (!selector && !text) return;
-        const args = { selector, text, exactText, exactValue, gone: !!gone, frameSelector };
+        const args = { selector, text, exactText, exactValue, gone: !!gone, frameSelector, expectedUrl: currentUrl };
         const result = await sendTab(tabId, "check", args, 3000);
-        if (expected === undefined) {
+        if (result.stale) {
+          observed = "URL changed during check";
+        } else if (expected === undefined) {
           if (result) return;
         } else {
           if (typeof result?.matches !== "boolean") throw new Error("Update the Firefox add-on to use exact waits");
@@ -815,6 +817,7 @@ async function waitFor(tabId, { selector, text, exactText, exactValue, url, gone
 }
 
 let captureSequence = 0;
+const capturesByTab = new Map();
 
 const methods = {
   async ping() {
@@ -894,8 +897,17 @@ const methods = {
     return sendTab(tabId, "snapshot", opts);
   },
 
-  async act({ tabId, steps, timeoutMs = 15000 }, owner) {
+  async act(params, owner) {
+    checkKeys(params, ["tabId", "steps", "timeoutMs"], "act");
+    const { tabId, steps, timeoutMs = 15000 } = params;
+    if (!Number.isInteger(tabId)) throw new Error("act needs a tabId");
+    validateSteps(steps, timeoutMs, document.createElement("div"));
     try {
+      for (const step of steps) {
+        if (step.action === "upload" && step.files.some(id => !staged.has(id))) {
+          throw new Error("Staged upload expired or missing; retry the step");
+        }
+      }
       return await runActSteps(tabId, steps, timeoutMs, owner);
     } finally {
       // Staged uploads are single-use; drop them even when an earlier step failed.
@@ -923,46 +935,61 @@ const methods = {
     return executeEval(tabId, code, args, frameSelector, timeoutMs);
   },
 
-  async screenshot({ tabId, fullPage, ref, selector, frameSelector, format = "png", quality = 80, scale = 1 }) {
-    const crop = ref !== undefined || selector ? await sendTab(tabId, "prepareCrop", { ref, selector, frameSelector }) : null;
-    const rect = crop ? crop.rect : fullPage ? await sendTab(tabId, "pageRect") : null;
-    // Viewport captures also work on pages where no content script can run.
-    // Never inject a script just to hide a cursor that cannot be there.
-    const id = ++captureSequence;
-    const capture = async (start) => {
-      try {
-        const res = await browser.tabs.sendMessage(tabId, { op: "cursorCapture", args: { id, start } }, { frameId: 0 });
-        if (res && !res.ok) throw new Error(res.e);
-        return res?.v;
-      } catch (error) {
-        if (!isNavigationError(error)) throw error;
-      }
-    };
-    let suspended;
+  async screenshot(params) {
+    // A crop changes shared scroll positions until restoreCrop. Queue all captures of this tab only.
+    const { tabId } = params;
+    const run = () => captureScreenshot(params);
+    const previous = capturesByTab.get(tabId);
+    const pending = previous ? previous.then(run, run) : run();
+    capturesByTab.set(tabId, pending);
     try {
-      suspended = await capture(true);
-      const opts = { format, scale };
-      if (format === "jpeg") opts.quality = quality;
-      if (rect) opts.rect = rect;
-      let dataUrl = await browser.tabs.captureTab(tabId, opts);
-      if (dataUrl.length > 900_000) {
-        opts.format = "jpeg";
-        opts.quality = Math.min(quality, 70);
-        dataUrl = await browser.tabs.captureTab(tabId, opts);
-        if (dataUrl.length > 900_000) {
-          opts.scale = Math.min(scale, 0.5);
-          dataUrl = await browser.tabs.captureTab(tabId, opts);
-        }
-      }
-      return { dataUrl, rect };
+      return await pending;
     } finally {
-      try {
-        if (crop?.token) await sendTab(tabId, "restoreCrop", { token: crop.token });
-      } finally {
-        if (suspended) await capture(false);
-      }
+      if (capturesByTab.get(tabId) === pending) capturesByTab.delete(tabId);
     }
   },
 };
+
+async function captureScreenshot({ tabId, fullPage, ref, selector, frameSelector, format = "png", quality = 80, scale = 1 }) {
+  if (paused) throw new Error(PAUSE_ERROR);
+  const crop = ref !== undefined || selector ? await sendTab(tabId, "prepareCrop", { ref, selector, frameSelector }) : null;
+  const rect = crop?.rect ?? (fullPage ? await sendTab(tabId, "pageRect") : null);
+  // Don't inject a content script for a viewport capture on a restricted page.
+  const id = ++captureSequence;
+  const capture = async (start) => {
+    try {
+      const res = await browser.tabs.sendMessage(tabId, { op: "cursorCapture", args: { id, start } }, { frameId: 0 });
+      if (res && !res.ok) throw new Error(res.e);
+      return res?.v;
+    } catch (error) {
+      if (!isNavigationError(error)) throw error;
+    }
+  };
+  let suspended;
+  try {
+    suspended = await capture(true);
+    if (paused) throw new Error(PAUSE_ERROR);
+    const opts = { format, scale };
+    if (format === "jpeg") opts.quality = quality;
+    if (rect) opts.rect = rect;
+    let dataUrl = await browser.tabs.captureTab(tabId, opts);
+    if (dataUrl.length > 900_000) {
+      opts.format = "jpeg";
+      opts.quality = Math.min(quality, 70);
+      dataUrl = await browser.tabs.captureTab(tabId, opts);
+      if (dataUrl.length > 900_000) {
+        opts.scale = Math.min(scale, 0.5);
+        dataUrl = await browser.tabs.captureTab(tabId, opts);
+      }
+    }
+    return { dataUrl, rect };
+  } finally {
+    try {
+      if (crop?.token) await sendTab(tabId, "restoreCrop", { token: crop.token });
+    } finally {
+      if (suspended) await capture(false);
+    }
+  }
+}
 
 connect();

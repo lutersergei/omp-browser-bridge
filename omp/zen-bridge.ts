@@ -3,7 +3,8 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { FirefoxBridge } from "./client.ts";
-import { actions, checkAttributeSupport, checkTableResult, checkWaitSupport, validateOptions } from "./arguments.mjs";
+import { actions } from "../firefox/steps.js";
+import { checkAttributeSupport, checkTableResult, checkWaitSupport, validateOptions } from "./arguments.mjs";
 import { type ActResult, stageFiles } from "./index.ts";
 import { SnapshotHistory } from "./snapshot-diff.mjs";
 import { findMatchingTabs } from "./tab-target.mjs";
@@ -27,6 +28,7 @@ const actHelp = `zen-bridge act HANDLE JSON | -
   steps: nonempty array. Actions: ${actions.join(", ")}.
   Target by ref from snapshot or CSS selector (optional frameSelector).
   fill: replace text; type: append; select: option text/value. Supply value.
+    To clear a field explicitly pass "value":"" with fill.
   press: {"action":"press","value":"Enter"} (not "key"); also "Control+a".
     Defaults to the focused element. Synthetic key events do not perform native
     contenteditable edits: Backspace can succeed without deleting in ProseMirror or TipTap.
@@ -89,14 +91,13 @@ function webUrl(raw: string) {
   return url.href;
 }
 
-async function parameters(cmd: string, raw: string | undefined): Promise<Params> {
+async function parameters(cmd: string, raw: string | undefined) {
   if (raw === "-") {
     raw = "";
     for await (const chunk of process.stdin.setEncoding("utf8")) raw += chunk;
   }
-  const p = JSON.parse(raw ?? "{}");
-  validateOptions(cmd, p);
-  return p;
+  const p: Params = JSON.parse(raw ?? "{}");
+  return { p, actBudget: validateOptions(cmd, p) };
 }
 
 async function receive(label: string) {
@@ -115,7 +116,7 @@ async function receive(label: string) {
   try {
     const info = await bridge.call<Info>("ping", {});
     if (!info.tabHandoff || info.paused) throw new Error("Enable handoff and resume agent control in Zen");
-    const name = `AGY: ${label.replace(/[\x00-\x1f]/g, " ").slice(0, 80)} (PID ${process.pid})`;
+    const name = `AGY: ${Array.from(label.replace(/[\x00-\x1f]/g, " ")).slice(0, 80).join("")} (PID ${process.pid})`;
     await bridge.call("registerSession", { label: name });
     console.error(`Zen: select ${name} and click Send current tab`);
     const id = await tab.promise;
@@ -132,7 +133,7 @@ function describe(info: Info, t: Tab) {
   return { handle: `${info.browserSession}:${t.id}`, title: t.title, url: t.url, active: t.active, discarded: t.discarded, loaded: t.loaded };
 }
 
-async function execute(bridge: FirefoxBridge, cmd: string, arg: string, p: Params) {
+async function execute(bridge: FirefoxBridge, cmd: string, arg: string, p: Params, actBudget?: number) {
   const info = await bridge.call<Info>("ping", {});
   if (cmd === "status") return {
     version: info.version, paused: info.paused, handoff: info.tabHandoff, exactWait: info.exactWait,
@@ -162,12 +163,10 @@ async function execute(bridge: FirefoxBridge, cmd: string, arg: string, p: Param
       return history.observe("region", snap, diff);
     };
     if (p.diff) await observe(false);
-    let timeoutMs = 10_000;
     for (const step of steps) {
       if (step.action === "upload") step.files = await stageFiles(step.files, process.cwd(), chunk => bridge.call("stageFile", chunk));
-      timeoutMs += (step.timeoutMs ?? 10_000) + Number(p.timeoutMs ?? 15_000);
     }
-    const result = await bridge.call<ActResult>("act", { tabId, steps, timeoutMs: p.timeoutMs }, { timeoutMs });
+    const result = await bridge.call<ActResult>("act", { tabId, steps, timeoutMs: p.timeoutMs }, { timeoutMs: actBudget });
     if (result.error) throw new Error(result.error);
     if (!p.diff) return result;
     try { return { ...result, diff: await observe(true) }; }
@@ -196,9 +195,10 @@ async function main() {
     throw new Error("Unexpected argument. Quote the title, URL or JSON as one argument.");
   }
   if (cmd === "receive") return console.log(JSON.stringify(await receive(arg || basename(process.cwd()))));
-  const p = ["status", "find", "open", "activate", "close"].includes(cmd) ? {} : await parameters(cmd, raw);
+  const { p, actBudget } = ["status", "find", "open", "activate", "close"].includes(cmd)
+    ? { p: {}, actBudget: undefined } : await parameters(cmd, raw);
   const bridge = await FirefoxBridge.connect();
-  try { console.log(JSON.stringify(await execute(bridge, cmd, arg, p))); }
+  try { console.log(JSON.stringify(await execute(bridge, cmd, arg, p, actBudget))); }
   finally { bridge.close(); }
 }
 

@@ -1,9 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
-import { runInNewContext } from "node:vm";
+import { confirmClickDownload as confirm } from "../firefox/downloads.js";
 
-const script = readFileSync(new URL("../firefox/downloads.js", import.meta.url), "utf8");
 const target = {
   documentUrl: "https://example.test/exports?year=2026#files",
   expectedUrl: "https://example.test/archive.csv?a=1",
@@ -23,7 +21,6 @@ function event() {
 }
 
 function firefox(onSearch = () => {}) {
-  const confirm = runInNewContext(`${script}\nconfirmClickDownload`, { setTimeout, clearTimeout, URL });
   const items = new Map();
   const downloads = {
     onCreated: event(),

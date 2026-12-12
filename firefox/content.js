@@ -20,6 +20,15 @@
   let nextId = 1;
   const documentIds = new WeakMap();
 
+  function documentIdentity(doc) {
+    let identity = documentIds.get(doc);
+    if (identity === undefined) {
+      identity = crypto.getRandomValues(new BigUint64Array(1))[0];
+      documentIds.set(doc, identity);
+    }
+    return identity;
+  }
+
   function refOf(el) {
     let id = idOf.get(el);
     if (!id) {
@@ -68,12 +77,24 @@
     return win.getComputedStyle(el);
   }
 
+  const composedParent = el => el.assignedSlot || el.parentElement || el.getRootNode?.().host;
+
   function visible(el) {
-    if (el.checkVisibility) {
-      if (el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return true;
-      return style(el).display === "contents";
-    }
+    if (el.checkVisibility) return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
     return !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+  }
+
+  // A display:contents element has no box for checkVisibility, but it can render text and children.
+  function contentsVisibility(el) {
+    if (!el.checkVisibility) return null;
+    const css = style(el);
+    if (css.display !== "contents") return null;
+    for (let parent = composedParent(el); parent; parent = composedParent(parent)) {
+      const ancestor = style(parent);
+      if (ancestor.display === "none" || (ancestor.display !== "contents" &&
+          (ancestor.opacity === "0" || ancestor.contentVisibility === "hidden"))) return null;
+    }
+    return css.visibility !== "hidden" && css.visibility !== "collapse";
   }
 
   function roleOf(el) {
@@ -282,6 +303,7 @@
     }
     pruneRefs();
 
+    let identity = documentIdentity(root.ownerDocument || document);
     const onlyRefs = mode === "interactive";
     const vw = window.innerWidth;
     const vh = window.innerHeight;
@@ -301,14 +323,14 @@
       return r.bottom <= 0 || r.right <= 0 || r.top >= vh || r.left >= vw;
     };
 
-    const walkChildren = (node) => {
+    const walkChildren = (node, includeText = true) => {
       const shadow = node.openOrClosedShadowRoot || node.shadowRoot;
       let kids = shadow ? shadow.childNodes : node.childNodes;
       if (!shadow && node.localName === "slot") {
         const assigned = node.assignedNodes({ flatten: true });
         if (assigned.length) kids = assigned;
       }
-      for (const kid of kids) walk(kid);
+      for (const kid of kids) if (includeText || kid.nodeType !== 3) walk(kid);
     };
 
     const walk = (node) => {
@@ -322,13 +344,21 @@
       const tag = el.localName;
       if (SKIP.has(tag) || isOverlay(el) || el.getAttribute("aria-hidden") === "true") return;
       if (el.inert || el.hasAttribute("inert")) return;
-      if (!visible(el) || outOfView(el)) return;
+      if (!visible(el)) {
+        const contents = contentsVisibility(el);
+        if (contents === null) return;
+        // A child can override inherited visibility even when its boxless parent is hidden.
+        if (!contents) return walkChildren(el, false);
+      }
+      if (outOfView(el)) return;
 
       if (tag === "iframe" || tag === "frame") {
         let doc = null;
         try {
           doc = el.contentDocument;
         } catch {}
+        // Fold document identities in walk order so a frame reload changes this fixed-size ID.
+        if (doc) identity = BigInt.asUintN(64, (identity ^ documentIdentity(doc)) * 1099511628211n);
         flush();
         const frameBody = doc?.body || doc?.documentElement;
         if (frameBody) {
@@ -381,12 +411,10 @@
     flush();
     const full = lines.join("\n").replace(/\n{3,}/g, "\n\n");
     const text = full.slice(offset, offset + maxChars);
-    const doc = root.ownerDocument || document;
-    if (!documentIds.has(doc)) documentIds.set(doc, crypto.getRandomValues(new Uint32Array(4)).join("-"));
     return {
       title: (document.title || "").replace(/[\r\n]+/g, " ").trim(),
       url: location.href,
-      documentId: documentIds.get(doc),
+      documentId: identity.toString(16),
       text,
       offset,
       total: full.length,
@@ -680,6 +708,36 @@
     return document.body || document.documentElement;
   }
 
+  const clippingOverflow = new Set(["auto", "scroll", "hidden", "clip"]);
+
+  function visibleArea(el, doc, win) {
+    const rect = el.getBoundingClientRect();
+    let left = Math.max(0, rect.left);
+    let top = Math.max(0, rect.top);
+    let right = Math.min(win.innerWidth, rect.right);
+    let bottom = Math.min(win.innerHeight, rect.bottom);
+    for (let parent = composedParent(el); parent && right > left && bottom > top; parent = composedParent(parent)) {
+      if (parent === doc.documentElement || parent === doc.scrollingElement) continue;
+      const css = style(parent);
+      if (css.display === "contents") continue;
+      const clipX = clippingOverflow.has(css.overflowX);
+      const clipY = clippingOverflow.has(css.overflowY);
+      if (!clipX && !clipY) continue;
+      const r = parent.getBoundingClientRect();
+      if (clipX) {
+        const x = r.left + parent.clientLeft;
+        left = Math.max(left, x);
+        right = Math.min(right, x + parent.clientWidth);
+      }
+      if (clipY) {
+        const y = r.top + parent.clientTop;
+        top = Math.max(top, y);
+        bottom = Math.min(bottom, y + parent.clientHeight);
+      }
+    }
+    return right > left && bottom > top ? (right - left) * (bottom - top) : 0;
+  }
+
   function scrollTarget(el) {
     const page = document.scrollingElement || document.documentElement;
     if (!el && page.scrollHeight > window.innerHeight) {
@@ -697,7 +755,7 @@
     const x = (Math.max(0, box.left) + Math.min(win.innerWidth, box.right)) / 2;
     const y = (Math.max(0, box.top) + Math.min(win.innerHeight, box.bottom)) / 2;
     for (let node = doc.elementFromPoint(x, y); node && node !== scope && scope.contains(node); node = node.parentElement) {
-      if (scrollable(node)) return node;
+      if (scrollable(node) && visible(node)) return node;
     }
 
     // The centre may be empty or covered by a player. Prefer the largest visible list.
@@ -709,12 +767,10 @@
       for (const node of root.children) {
         if (isOverlay(node)) continue;
         if (scrollable(node) && visible(node)) {
-          const r = node.getBoundingClientRect();
-          const width = Math.min(r.right, win.innerWidth) - Math.max(r.left, 0);
-          const height = Math.min(r.bottom, win.innerHeight) - Math.max(r.top, 0);
-          if (width > 0 && height > 0 && width * height > area) {
+          const size = visibleArea(node, doc, win);
+          if (size > area) {
             best = node;
-            area = width * height;
+            area = size;
           }
         }
         scan(node);
@@ -924,7 +980,7 @@
     let node = el;
     while (node && !node.matches("a[href], area[href]")) node = node.parentElement ?? node.getRootNode().host;
     const rawUrl = target.expectedUrl ?? node?.getAttribute("href");
-    if (!rawUrl) throw new Error("Provide expectedUrl for a download button without a link");
+    if (rawUrl === undefined || rawUrl === null) throw new Error("Provide expectedUrl for a download button without a link");
     const expectedUrl = new URL(rawUrl, el.ownerDocument.baseURI);
     if (expectedUrl.protocol !== "http:" && expectedUrl.protocol !== "https:") {
       throw new Error("Firefox can only confirm HTTP(S) download links; other schemes may omit attribution");
@@ -949,14 +1005,17 @@
     let root = document;
     if (frameSelector) {
       const frame = document.querySelector(frameSelector);
-      if (!frame && alternative) return false;
-      if (!frame) throw new Error(`No frame matches frameSelector ${frameSelector}`);
-      try {
-        root = frame.contentDocument || root;
-        if (!frame.contentDocument) throw new Error(`Cannot access frame document for ${frameSelector} (cross-origin or sandboxed)`);
-      } catch {
-        throw new Error(`Cannot access frame document for ${frameSelector} (cross-origin or sandboxed)`);
+      if (!frame) {
+        if (selector) document.querySelector(selector); // Validate CSS before treating the frame as gone.
+        if (gone || alternative) return !!gone;
+        throw new Error(`No frame matches frameSelector ${frameSelector}`);
       }
+      try {
+        root = frame.contentDocument;
+      } catch {
+        root = null;
+      }
+      if (!root) throw new Error(`Cannot access frame document for ${frameSelector} (cross-origin or sandboxed)`);
     }
     if (selector) {
       let el = querySelectorDeep(root, selector);
@@ -971,7 +1030,7 @@
           } catch {}
         }
       }
-      found = !!el && visible(el);
+      found = !!el && (visible(el) || contentsVisibility(el) === true);
       if (exactText !== undefined || exactValue !== undefined) {
         if (!found) return { matches: false, observed: el ? "hidden" : "missing" };
         if (exactValue !== undefined && el.type === "password") throw new Error("Cannot inspect password values");
@@ -1136,7 +1195,8 @@
             result = clickDownload(msg.args);
             break;
           case "check":
-            result = msg.args.anyOf ? checkAny(msg.args.anyOf) : check(msg.args);
+            if (msg.args.expectedUrl !== undefined && location.href !== msg.args.expectedUrl) result = { stale: true };
+            else result = msg.args.anyOf ? checkAny(msg.args.anyOf) : check(msg.args);
             break;
           case "prepareCrop":
             result = prepareCrop(msg.args);

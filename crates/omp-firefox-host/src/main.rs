@@ -194,17 +194,6 @@ where
     let (reader, mut writer) = tokio::io::split(stream);
     let (client_tx, mut client_rx) = mpsc::channel::<Vec<u8>>(64);
 
-    // Notify router that client connected
-    let conn_router_tx = router_tx.clone();
-    tokio::spawn(async move {
-        let _ = conn_router_tx
-            .send(RouterCmd::ClientConnected {
-                client_id,
-                tx: client_tx,
-            })
-            .await;
-    });
-
     // Client writer task
     tokio::spawn(async move {
         while let Some(msg) = client_rx.recv().await {
@@ -216,8 +205,19 @@ where
     });
 
     // Client reader task
-    let disc_router_tx = router_tx.clone();
     tokio::spawn(async move {
+        // Queue registration before any message or disconnect from this client.
+        if router_tx
+            .send(RouterCmd::ClientConnected {
+                client_id,
+                tx: client_tx,
+            })
+            .await
+            .is_err()
+        {
+            return;
+        }
+
         let mut lines = BufReader::new(reader).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             if line.len() > MAX_LINE_BUFFER {
@@ -241,7 +241,7 @@ where
             }
         }
 
-        let _ = disc_router_tx
+        let _ = router_tx
             .send(RouterCmd::ClientDisconnected { client_id })
             .await;
     });

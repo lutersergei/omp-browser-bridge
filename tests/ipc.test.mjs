@@ -99,37 +99,47 @@ async function nextValue(iterator, description) {
   }
 }
 
-async function exerciseHandoff(reader, sendNative, endpoint, first) {
+function readClientMessages(socket) {
+  const lines = createInterface({ input: socket });
+  const reader = lines[Symbol.asyncIterator]();
+  return {
+    nextMessage: async () => JSON.parse(await nextValue(reader, "client message")),
+    close: () => lines.close(),
+  };
+}
+
+async function exerciseHandoff(reader, sendNative, endpoint, first, firstReader) {
   const second = net.createConnection(endpoint);
-  const firstLines = createInterface({ input: first });
-  const secondLines = createInterface({ input: second });
-  const firstReader = firstLines[Symbol.asyncIterator]();
-  const secondReader = secondLines[Symbol.asyncIterator]();
+  const secondReader = readClientMessages(second);
   const write = (socket, message) => socket.write(`${JSON.stringify(message)}\n`);
-  const next = async (lines) => JSON.parse(await nextValue(lines, "client message"));
   try {
-    await new Promise((resolve, reject) => {
+    const connection = new Promise((resolve, reject) => {
       second.once("connect", resolve);
       second.once("error", reject);
     });
+    const label = `${"x".repeat(159)}😀`;
+    const register = { id: 1, method: "registerSession", params: { label: ` ${label}🚀 ` } };
+    write(second, register);
+    await connection;
+
     const connected = await reader.nextMessage();
     assert.equal(connected.count, 2);
     assert.deepEqual(connected.sessions, []);
-    const register = { id: 1, method: "registerSession", params: { label: "Same project" } };
+    const secondRegistration = await reader.nextMessage();
+    assert.deepEqual(await secondReader.nextMessage(), { id: 1, ok: true });
+    const [secondSession] = secondRegistration.sessions;
+    assert.equal(secondSession.label, label);
+
     write(first, register);
     const firstRegistration = await reader.nextMessage();
-    assert.deepEqual(await next(firstReader), { id: 1, ok: true });
-    const [firstSession] = firstRegistration.sessions;
-    write(second, register);
-    const secondRegistration = await reader.nextMessage();
-    assert.deepEqual(await next(secondReader), { id: 1, ok: true });
-    const secondSession = secondRegistration.sessions.find(({ id }) => id !== firstSession.id);
-    assert.equal(secondSession.label, firstSession.label);
+    assert.deepEqual(await firstReader.nextMessage(), { id: 1, ok: true });
+    const firstSession = firstRegistration.sessions.find(({ id }) => id !== secondSession.id);
+    assert.equal(firstSession.label, label);
 
     const tab = { id: 38, title: "Keep unsaved form" };
     const handoff = { type: "tabHandoff", handoffId: 7, clientId: secondSession.id, tab };
     sendNative(handoff);
-    assert.deepEqual(await next(secondReader), { type: "tabHandoff", handoffId: 7, tab });
+    assert.deepEqual(await secondReader.nextMessage(), { type: "tabHandoff", handoffId: 7, tab });
     const ack = { type: "tabHandoffResult", handoffId: 7, ok: true };
     write(first, { ...ack, clientId: secondSession.id });
     assert.deepEqual(await reader.nextMessage(), { ...ack, clientId: firstSession.id });
@@ -144,10 +154,9 @@ async function exerciseHandoff(reader, sendNative, endpoint, first) {
 
     write(first, { ...register, id: 2 });
     await reader.nextMessage();
-    assert.deepEqual(await next(firstReader), { id: 2, ok: true }, "No handoff event leaked to the first client");
+    assert.deepEqual(await firstReader.nextMessage(), { id: 2, ok: true }, "No handoff event leaked to the first client");
   } finally {
-    firstLines.close();
-    secondLines.close();
+    secondReader.close();
     second.destroy();
   }
 }
@@ -170,6 +179,8 @@ describe("host process IPC round-trip", () => {
 
     const frames = readNativeFrames(hostProc.stdout);
     const reader = { nextMessage: () => nextValue(frames, "native frame") };
+    let socket;
+    let socketReader;
 
     try {
       // 1. Send native-messaging hello frame
@@ -196,31 +207,18 @@ describe("host process IPC round-trip", () => {
       }
       assert.ok(endpoint, `Host failed to write metadata with endpoint in ${tmpDir}`);
 
-      // 4. Connect to socket as an omp client
-      const socket = net.createConnection(endpoint);
-      await new Promise((resolve, reject) => {
+      // 4. Queue the first RPC without waiting for the host to report the new client.
+      socket = net.createConnection(endpoint);
+      socketReader = readClientMessages(socket);
+      const connection = new Promise((resolve, reject) => {
         socket.once("connect", resolve);
         socket.once("error", reject);
       });
+      socket.write(`${JSON.stringify({ id: 42, clientId: 999, method: "ping", params: {} })}\n`);
+      await connection;
 
-      // Host notifies extension about new client count: count: 1
       const clientConnectMsg = await reader.nextMessage();
       assert.deepEqual(clientConnectMsg, { type: "clients", count: 1, sessions: [] });
-
-      // 5. Send RPC request from socket client
-      socket.setEncoding("utf8");
-      let socketBuffer = "";
-      const socketResponsePromise = new Promise((resolve) => {
-        socket.on("data", (chunk) => {
-          socketBuffer += chunk;
-          const nl = socketBuffer.indexOf("\n");
-          if (nl >= 0) {
-            resolve(JSON.parse(socketBuffer.slice(0, nl)));
-          }
-        });
-      });
-
-      socket.write(`${JSON.stringify({ id: 42, clientId: 999, method: "ping", params: {} })}\n`);
 
       // Host forwards to extension as a native message { type: "request", id: <seq>, method: "ping", params: {} }
       const extRequest = await reader.nextMessage();
@@ -240,10 +238,10 @@ describe("host process IPC round-trip", () => {
       );
 
       // Socket client receives reply
-      const rpcReply = await socketResponsePromise;
+      const rpcReply = await socketReader.nextMessage();
       assert.deepEqual(rpcReply, { id: 42, ok: true, result: { version: "0.2.3" } });
 
-      await exerciseHandoff(reader, (msg) => hostProc.stdin.write(encodeNativeFrame(msg)), endpoint, socket);
+      await exerciseHandoff(reader, (msg) => hostProc.stdin.write(encodeNativeFrame(msg)), endpoint, socket, socketReader);
 
       // Cleanly close socket
       socket.end();
@@ -267,6 +265,8 @@ describe("host process IPC round-trip", () => {
       });
       assert.equal(exitCode, 0);
     } finally {
+      socketReader?.close();
+      socket?.destroy();
       if (hostProc.exitCode === null) {
         hostProc.kill();
       }
@@ -297,6 +297,8 @@ describe("host process IPC round-trip", () => {
 
     const frames = readNativeFrames(hostProc.stdout);
     const reader = { nextMessage: () => nextValue(frames, "native frame") };
+    let clientSocket;
+    let socketReader;
 
     try {
       // Send extension hello message
@@ -325,27 +327,21 @@ describe("host process IPC round-trip", () => {
       assert.equal(meta.hostImpl, "rust");
       assert.equal(meta.browserSession, "rust-session-uuid");
 
-      // Connect client socket to the host endpoint
-      const clientSocket = net.connect(meta.endpoint);
-      await new Promise((resolve, reject) => {
+      // Send the first ping without waiting for the host to report the new client.
+      clientSocket = net.connect(meta.endpoint);
+      socketReader = readClientMessages(clientSocket);
+      const connection = new Promise((resolve, reject) => {
         clientSocket.once("connect", resolve);
         clientSocket.once("error", reject);
       });
+      clientSocket.write(`${JSON.stringify({ id: 101, method: "ping" })}\n`);
+      await connection;
 
-      // Extension should receive updated clients frame (count = 1)
       const clientConnectedFrame = await reader.nextMessage();
       assert.equal(clientConnectedFrame.type, "clients");
       assert.equal(clientConnectedFrame.count, 1);
 
-      // Test ping directly answered by the host
-      const pingPromise = new Promise((resolve) => {
-        clientSocket.once("data", (data) => {
-          const line = data.toString("utf8").trim();
-          resolve(JSON.parse(line));
-        });
-      });
-      clientSocket.write(`${JSON.stringify({ id: 101, method: "ping" })}\n`);
-      const pingResp = await pingPromise;
+      const pingResp = await socketReader.nextMessage();
       assert.equal(pingResp.id, 101);
       assert.equal(pingResp.ok, true);
       assert.equal(pingResp.result.pid, hostProc.pid);
@@ -358,19 +354,13 @@ describe("host process IPC round-trip", () => {
       assert.equal(rpcReq.method, "ping");
 
       // Extension responds
-      const rpcAnswerPromise = new Promise((resolve) => {
-        clientSocket.once("data", (data) => {
-          const line = data.toString("utf8").trim();
-          resolve(JSON.parse(line));
-        });
-      });
       hostProc.stdin.write(encodeNativeFrame({ type: "response", id: rpcReq.id, ok: true, result: [{ id: 1, title: "Test" }] }));
-      const rpcAnswer = await rpcAnswerPromise;
+      const rpcAnswer = await socketReader.nextMessage();
       assert.equal(rpcAnswer.id, 202);
       assert.equal(rpcAnswer.ok, true);
       assert.deepEqual(rpcAnswer.result, [{ id: 1, title: "Test" }]);
 
-      await exerciseHandoff(reader, (msg) => hostProc.stdin.write(encodeNativeFrame(msg)), meta.endpoint, clientSocket);
+      await exerciseHandoff(reader, (msg) => hostProc.stdin.write(encodeNativeFrame(msg)), meta.endpoint, clientSocket, socketReader);
 
       clientSocket.destroy();
       hostProc.stdin.end();
@@ -387,6 +377,8 @@ describe("host process IPC round-trip", () => {
       });
       assert.equal(exitCode, 0);
     } finally {
+      socketReader?.close();
+      clientSocket?.destroy();
       if (hostProc.exitCode === null) {
         hostProc.kill();
       }

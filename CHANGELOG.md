@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-13
+
+### Fixed
+- Choose a new recipient if a session disconnects. Refresh tab IDs after switching browsers and use an explicit `tabId` to resolve ambiguous `open` targets.
+- Pause cancels clicks pending script injection. Invalid steps and timeouts fail before any action runs, including for direct native clients. Clear fields explicitly with `value: ""`.
+- Waits distinguish redirects, removed frames and hidden text. Nested scrolling skips clipped lists.
+- Concurrent screenshots preserve scroll positions. Large snapshot changes remain readable and frame navigation resets the comparison.
+- Table metadata stays intact even with short text limits. Download links with an empty `href` resolve against the document base.
+- The native host accepts the first request reliably and handles Unicode session names consistently. Setup points to the signed Zen build.
+
+### Added
+
 - Read item and child attributes in `extract` alongside plain text.
 - End `act` with `wait.anyOf` to distinguish success, errors and dialogs in one request.
 - Get individual item refs inside focusable menus. Ignore the agent cursor even in direct CSS matches.

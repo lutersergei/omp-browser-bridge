@@ -60,6 +60,47 @@ test("table extraction preserves native spans, header associations, row groups a
   assert.match((await p.extract({ ...request, frameSelector: "#foreign" })).e, /Cannot access frame/);
 });
 
+test("table maxTextChars clips cell text, not id, headers, or scope", async () => {
+  const id = "quarterly-revenue";
+  const table = { localName: "table", rows: [
+    row("thead", 0, cell("Revenue", { header: true, id, scope: "colgroup" })),
+    row("tbody", 0, cell("1234", { headers: ` ${id} another-id ` }), cell("5", { headers: "" })),
+  ] };
+  const p = page({ querySelectorAll: () => [table] });
+  p.load();
+  const result = (await p.extract({ kind: "table", selector: "table", maxTextChars: 3 })).v;
+  assert.deepEqual(result.rows.map(r => r.cells), [
+    [{ text: "Re…", header: true, rowSpan: 1, colSpan: 1, id, scope: "colgroup" }],
+    [
+      { text: "12…", header: false, rowSpan: 1, colSpan: 1, headers: ` ${id} another-id ` },
+      { text: "5", header: false, rowSpan: 1, colSpan: 1, headers: "" },
+    ],
+  ]);
+});
+
+test("table header attributes page at complete rows and report a row that cannot fit", async () => {
+  const id = "i".repeat(16000);
+  const headers = "h".repeat(16000);
+  const table = { localName: "table", rows: [
+    row("thead", 0, cell("First", { header: true, id })),
+    row("tbody", 0, cell("Second", { headers }), cell("Still here")),
+    row("tbody", 1, cell("Third", { headers }), cell("Would be lost", { headers })),
+    row("tbody", 2, cell("Fourth", { headers: "x".repeat(31000) })),
+  ] };
+  const p = page({ querySelectorAll: () => [table] });
+  p.load();
+  const request = { kind: "table", selector: "table" };
+  const first = (await p.extract(request)).v;
+  assert.equal(first.rows[0].cells[0].id, id);
+  assert.equal(first.nextOffset, 1);
+  const next = (await p.extract({ ...request, offset: first.nextOffset })).v;
+  assert.equal(next.rows[0].cells[0].headers, headers);
+  assert.equal(next.rows[0].cells[1].text, "Still here");
+  assert.equal(next.nextOffset, 2);
+  assert.match((await p.extract({ ...request, offset: next.nextOffset })).e, /Record 2 exceeds the page budget/);
+  assert.match((await p.extract({ ...request, offset: 3 })).e, /Record 3 exceeds the page budget/);
+});
+
 test("tableIndex selects a matching table independently of row pagination", async () => {
   const tables = ["Commands", "Tools", "Permissions"].map(title => ({
     localName: "table", rows: [row("thead", 0, cell(title, { header: true })), row("tbody", 0, cell(`${title} detail`))],
@@ -186,6 +227,38 @@ test("scoped snapshots expand editor blocks once, page through them and retain t
   assert.equal(p.snapshot({ selector: "section" }).text, full);
   assert.doesNotMatch(p.snapshot({}).text, /Last/);
   assert.doesNotMatch(p.snapshot({ selector: "#editor", mode: "interactive" }).text, /Last/);
+});
+
+test("a page snapshot changes document identity when a nested frame navigates or reloads", () => {
+  function frame(id, childDocument) {
+    return Object.assign(element("iframe"), { id, contentDocument: childDocument });
+  }
+  function frameDocument(URL, ...children) {
+    const doc = { URL, body: element("body", ...children) };
+    doc.body.ownerDocument = doc;
+    return doc;
+  }
+  const initialUrl = "https://example.test/frame";
+  const leaf = frame("inner", frameDocument(initialUrl, "Same text"));
+  const outer = frame("outer", frameDocument("https://example.test/outer", leaf));
+  const others = Array.from({ length: 20 }, (_, i) => frame(`other${i}`, frameDocument(initialUrl)));
+  const p = page({ body: element("body", outer, ...others), documentElement: {} });
+
+  const first = p.snapshot({});
+  assert.match(first.text, /Same text/);
+  assert.equal(p.snapshot({ offset: 10, maxChars: 40 }).documentId, first.documentId);
+  assert.ok(first.documentId.length <= 64);
+
+  leaf.contentDocument = frameDocument(`${initialUrl}/other`, "Same text");
+  const navigated = p.snapshot({});
+  assert.equal(navigated.text, first.text);
+  assert.notEqual(navigated.documentId, first.documentId);
+
+  leaf.contentDocument = frameDocument(leaf.contentDocument.URL, "Same text");
+  const reloaded = p.snapshot({});
+  assert.equal(reloaded.text, navigated.text);
+  assert.notEqual(reloaded.documentId, navigated.documentId);
+  assert.equal(p.snapshot({}).documentId, reloaded.documentId);
 });
 
 test("snapshot and item extraction exclude the cursor even for broad selectors and keep item offsets intact", async () => {

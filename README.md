@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/ofa1/omp-browser-bridge/actions/workflows/ci.yml"><img src="https://github.com/ofa1/omp-browser-bridge/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://addons.mozilla.org/firefox/addon/omp-browser-bridge/"><img src="https://img.shields.io/amo/v/omp-browser-bridge?label=AMO%20add-on" alt="AMO version"></a>
+  <a href="https://github.com/lutersergei/omp-browser-bridge/releases/latest">Signed Zen add-on</a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
 </p>
 
@@ -65,7 +65,7 @@ Follow these steps to connect `omp` to your Firefox browser:
    This copies the native host files into `~/.omp/firefox/host/`, selects an available Node.js runtime (>= 18) or the embedded `omp` runtime, and writes the native messaging manifest for Firefox.
 
 3. **Install the Firefox Add-on**:
-   Install the Mozilla-signed **OMP Bridge for Zen (lutersergei)** `.xpi` from `about:addons` using **Install Add-on From File**. The upstream store extension uses a different ID. For development, load `firefox/manifest.json` temporarily via `about:debugging`.
+   Download the Mozilla-signed **OMP Bridge for Zen (lutersergei)** `.xpi` from [the fork's releases](https://github.com/lutersergei/omp-browser-bridge/releases/latest). Open `about:addons` and choose **Install Add-on From File**. The upstream store extension uses a different ID. For development, load `firefox/manifest.json` temporarily via `about:debugging`.
 
 4. **Enable browser control**:
    Inside `omp`, turn on browser control:
@@ -105,6 +105,8 @@ In a new AGY session ask to read a Zen tab by title or URL. To choose a tab from
 ### Hand a Zen tab to a session
 
 Run `/firefox on` in each receiving OMP session. Open the bridge popup on the tab you want to share, select a session if more than one is connected, and click **Send current tab**. The tab stays open without a reload. When targeting a tab by a title or URL substring instead, choose by tab ID if multiple tabs match.
+
+If the selected session disconnects, choose a recipient again. After switching browser sessions, get fresh tab IDs with `firefox_tabs list` or send the tab again. The same number can identify a different tab in another profile.
 
 These fork features require the matching OMP plugin, native host and browser add-on. When switching from the store build with the same version number, run `/firefox setup` explicitly and reload the add-on; updating only the plugin is not sufficient.
 
@@ -240,7 +242,7 @@ Run `/firefox status` inside `omp` to inspect the connection:
    - **macOS**: `~/Library/Application Support/Mozilla/NativeMessagingHosts/omp_firefox.json`
    - **Linux**: `~/.mozilla/native-messaging-hosts/omp_firefox.json`
    - **Windows**: Check registry key `HKCU\Software\Mozilla\NativeMessagingHosts\omp_firefox`
-2. Open Firefox and check `about:addons` to ensure **OMP Browser Bridge** is enabled.
+2. Open `about:addons` and make sure **OMP Bridge for Zen (lutersergei)** is enabled, not the upstream store extension.
 3. Open the browser console in Firefox (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>J</kbd> or <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>J</kbd>) to look for native messaging connection errors.
 
 ### Multiple Firefox Instances

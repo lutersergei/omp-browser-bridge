@@ -8,7 +8,7 @@ function downloadMatchUrl(raw) {
   return url.href;
 }
 
-async function confirmClickDownload(downloads, timeoutMs, clickTarget) {
+export async function confirmClickDownload(downloads, timeoutMs, clickTarget) {
   if (watchingClickDownload) throw new Error("Another Firefox download click is already being confirmed");
   watchingClickDownload = true;
   const created = new Map();

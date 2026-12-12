@@ -36,6 +36,7 @@ let lastActivityKey = null;
 let handoffState;
 let handoffTab;
 let lastSessionsKey;
+let requireChoice = false;
 let sending = false;
 let deliveredSessionKey;
 
@@ -120,30 +121,37 @@ function renderHandoff() {
   if (!handoffState) return;
   const { hostConnected, paused, clients, sessions = [] } = handoffState;
   handoffSection.hidden = !hostConnected;
-  if (deliveredSessionKey && !sessions.some(({ key }) => key === deliveredSessionKey)) showHandoffResult("");
-  handoffDestination.hidden = sessions.length < 2;
   const sessionsKey = JSON.stringify(sessions);
   if (sessionsKey !== lastSessionsKey) {
     lastSessionsKey = sessionsKey;
+    // Auto-select only while the original sole recipient is still connected.
     const selected = handoffSession.value;
+    const lost = selected && !sessions.some(({ key }) => key === selected);
+    const keepSelection = requireChoice && selected && !lost;
+    if (lost || sessions.length > 1) requireChoice = true;
+    if (lost && !sending && selected !== deliveredSessionKey) {
+      showHandoffResult("Session disconnected. Choose a session again.", true);
+    }
     const labels = new Map();
     for (const { label } of sessions) labels.set(label, (labels.get(label) ?? 0) + 1);
     handoffSession.replaceChildren(
       new Option("Choose a session", ""),
       ...sessions.map(({ key, label, id }) => new Option(labels.get(label) > 1 ? `${label} #${id}` : label, key)),
     );
-    if (sessions.some(({ key }) => key === selected)) handoffSession.value = selected;
+    if (!requireChoice && sessions.length === 1) handoffSession.value = sessions[0].key;
+    else if (keepSelection) handoffSession.value = selected;
   }
+  handoffDestination.hidden = !requireChoice || !sessions.length;
   const tabReady = Number.isInteger(handoffTab?.id) && !handoffTab.url?.startsWith("moz-extension://");
   const hint = paused ? "Resume agent control to send this tab."
     : !sessions.length ? clients ? "No session can receive this tab. Update OMP and reconnect." : "Run /firefox on in OMP to connect a session."
     : handoffTab === undefined ? "Finding the current tab…"
     : !tabReady ? "Open this popup on the tab you want to send."
-    : sessions.length === 1 ? `Session: ${sessions[0].label}`
+    : !requireChoice ? `Session: ${sessions[0].label}`
     : "";
   if (handoffHint.textContent !== hint) handoffHint.textContent = hint;
   handoffSession.disabled = sending || paused;
-  handoffSend.disabled = !tabReady || paused || sending || !(sessions.length === 1 || handoffSession.value);
+  handoffSend.disabled = !tabReady || paused || sending || !handoffSession.value;
   handoffSend.textContent = sending ? "Sending…" : "Send current tab";
 }
 
@@ -160,8 +168,8 @@ handoffSession.addEventListener("change", () => {
 
 handoffSend.addEventListener("click", async () => {
   const { sessions } = handoffState;
-  const destination = sessions.length === 1 ? sessions[0] : sessions.find(({ key }) => key === handoffSession.value);
-  if (!destination || sending) return;
+  const destination = sessions.find(({ key }) => key === handoffSession.value);
+  if (!destination || handoffSend.disabled) return;
   sending = true;
   showHandoffResult("");
   renderHandoff();

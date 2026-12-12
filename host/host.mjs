@@ -173,6 +173,18 @@ process.stdin.on("end", shutdown);
 const MAX_LINE_BUFFER = 64 * 1024 * 1024; // 64 MB
 const MAX_NATIVE_MSG_SIZE = 1_000_000; // 1 MB limit for Firefox native messaging
 
+function limitSessionLabel(label) {
+  let remaining = 160;
+  if (label.length <= remaining) return label;
+
+  let end = 0;
+  for (const point of label) {
+    end += point.length;
+    if (--remaining === 0) break;
+  }
+  return label.slice(0, end);
+}
+
 const server = net.createServer((socket) => {
   const client = { id: ++clientSeq, label: null, socket };
   clients.set(client.id, client);
@@ -206,7 +218,7 @@ const server = net.createServer((socket) => {
         continue;
       }
       if (req?.method === "registerSession") {
-        const label = typeof req.params?.label === "string" && req.params.label.trim().slice(0, 160);
+        const label = typeof req.params?.label === "string" && limitSessionLabel(req.params.label.trim());
         const ok = !!label;
         if (ok) {
           client.label = label;

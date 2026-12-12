@@ -51,6 +51,8 @@ async function validateBridgeDir(targetDir: string): Promise<void> {
   }
 }
 
+export const ZEN_ADDON_INSTALL = 'Install the signed "OMP Bridge for Zen (lutersergei)" XPI from https://github.com/lutersergei/omp-browser-bridge/releases and enable it in Zen.';
+
 export async function explainBridgeAbsence(hadCandidates: boolean): Promise<string> {
   const home = os.homedir();
   let primaryManifest: string;
@@ -65,7 +67,7 @@ export async function explainBridgeAbsence(hadCandidates: boolean): Promise<stri
   try {
     await fs.stat(primaryManifest);
   } catch {
-    return "Firefox native messaging host is not installed. Run '/firefox setup' (or 'npm run install-host') to register it with Firefox.";
+    return "Native messaging host is not installed. Run '/firefox setup' (or 'npm run install-host') to register it.";
   }
 
   let wrapperPath: string | undefined;
@@ -95,14 +97,13 @@ export async function explainBridgeAbsence(hadCandidates: boolean): Promise<stri
   if (hadCandidates) {
     return (
       `Found recent bridge endpoint(s) in ${getSocketDir()}, but connection was refused. ` +
-      `The host process may have terminated or Firefox was restarted. Ensure Firefox is running.`
+      `The host process may have terminated or Zen was restarted. Ensure Zen is running.`
     );
   }
 
   return (
-    `Native host is registered, but Firefox has not connected to it. ` +
-    `Ensure Firefox is running and the "OMP Browser Bridge" add-on is installed and enabled (from AMO or loaded in about:debugging). ` +
-    `The bridge starts automatically once Firefox loads the add-on.`
+    `Native host is registered, but Zen has not connected to it. Ensure Zen is running. ` +
+    `${ZEN_ADDON_INSTALL} The bridge starts automatically once Zen loads the add-on.`
   );
 }
 

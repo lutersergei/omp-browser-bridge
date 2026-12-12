@@ -27,7 +27,7 @@ OMP Browser Bridge consists of three coordinated pieces:
 
 1. Clone the repository:
    ```bash
-   git clone https://github.com/ofa1/omp-browser-bridge.git
+   git clone --branch feat/zen-workflows https://github.com/lutersergei/omp-browser-bridge.git
    cd omp-browser-bridge
    ```
 
@@ -90,9 +90,16 @@ Build the production WebExtension zip artifact:
 ```bash
 npm run build
 ```
-## Cutting an AMO & GitHub Release
+## Releasing the Zen fork
 
-Mozilla Add-ons (AMO) requires strict version increments: **a published or submitted version number can never be reused or re-signed on AMO**.
+Use a fresh version for each submission. Mozilla does not allow reusing even a submitted version number.
+
+1. Update `crates/omp-firefox-host/Cargo.toml` and `Cargo.lock`, run `npm run bump <version>`, and update `CHANGELOG.md`.
+2. Run `cargo build --locked -p omp-firefox-host`, `npm run check` and `npm run build:addon`. Test the ZIP in an isolated Zen profile.
+3. Commit on `feat/zen-workflows`. Submit the ZIP to **OMP Bridge for Zen (lutersergei)** in Mozilla Developer Hub with distribution **On your own** (unlisted).
+4. Verify the signed XPI matches the submitted build. Push the branch and `zen-v<version>` tag to the fork, then attach the signed XPI to the GitHub release. Do not use a `v*` tag for this fork: the upstream workflow targets the public store.
+
+## Upstream only: listed AMO & GitHub release
 
 When preparing a new release:
 1. **Bump versions synchronously**:

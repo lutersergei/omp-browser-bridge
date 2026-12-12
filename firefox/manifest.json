@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "OMP Bridge for Zen (lutersergei)",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Lets the omp coding agent browse in this browser through native messaging.",
   "author": "Omair Ahmed, fork by lutersergei",
   "homepage_url": "https://github.com/lutersergei/omp-browser-bridge/tree/feat/zen-workflows",
@@ -14,7 +14,8 @@
   },
   "permissions": ["nativeMessaging", "tabs", "tabGroups", "<all_urls>", "storage", "downloads"],
   "background": {
-    "scripts": ["downloads.js", "background.js"],
+    "scripts": ["background.js"],
+    "type": "module",
     "persistent": true
   },
   "icons": {
