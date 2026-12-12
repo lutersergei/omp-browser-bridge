@@ -12,12 +12,23 @@ const pendingHandoffs = new Map();
 let paused = false;
 let allowEval = false;
 let groupTabs = true;
+let showCursor = true;
+// A short-lived port per visible cursor, including cursors in borrowed tabs.
+// Closing a CLI request is not a host disconnect: keep the feedback visible.
+const cursorPorts = new Set();
+browser.runtime.onConnect.addListener((connection) => {
+  if (connection.name !== "agent-cursor" || connection.sender.id !== browser.runtime.id) return;
+  if (paused || !showCursor || !hostConnected) return connection.disconnect();
+  cursorPorts.add(connection);
+  connection.onDisconnect.addListener(() => cursorPorts.delete(connection));
+});
 const browserSession = typeof crypto.randomUUID === "function" ? crypto.randomUUID() : String(Date.now());
 const PAUSE_ERROR = "The user paused agent control in Firefox (OMP Browser Bridge popup or Alt+Shift+O). Ask them to resume it.";
 let hostConnected = false;
 let lastDisconnectError = null;
 
-browser.storage.local.get({ allowEval: false, paused: false, groupTabs: true }).then((res) => {
+browser.storage.local.get({ allowEval: false, paused: false, groupTabs: true, showCursor: true }).then((res) => {
+  showCursor = res.showCursor !== false;
   allowEval = !!res.allowEval;
   paused = !!res.paused;
   groupTabs = res.groupTabs !== false;
@@ -36,6 +47,10 @@ browser.storage.onChanged.addListener((changes, area) => {
       updateBadge();
       broadcastState();
     }
+    if ("showCursor" in changes) {
+      showCursor = changes.showCursor.newValue !== false;
+      broadcastState();
+    }
     if ("groupTabs" in changes) {
       groupTabs = changes.groupTabs.newValue !== false;
       broadcastState();
@@ -52,6 +67,10 @@ const STAGE_TTL_MS = 120_000;
 const MAX_STAGED_CHARS = 72 * 1024 * 1024; // ≈54 MB of file data
 
 function broadcastState() {
+  if (paused || !showCursor || !hostConnected) {
+    for (const connection of cursorPorts) connection.disconnect();
+    cursorPorts.clear();
+  }
   browser.runtime.sendMessage({ type: "state_changed" }).catch(() => {
     // Popup may not be open, ignore errors
   });
@@ -207,6 +226,7 @@ async function getState() {
     paused,
     allowEval,
     groupTabs,
+    showCursor,
     agentTabs: tabList,
     activity: [...activity],
     lastDisconnectError,
@@ -241,6 +261,11 @@ browser.runtime.onMessage.addListener((msg, sender) => {
         await browser.storage.local.set({ allowEval });
         broadcastState();
         return { ok: true, allowEval };
+      case "setShowCursor":
+        showCursor = !!msg.showCursor;
+        broadcastState();
+        await browser.storage.local.set({ showCursor });
+        return { ok: true, showCursor };
       case "setGroupTabs":
         groupTabs = msg.groupTabs !== false;
         await browser.storage.local.set({ groupTabs });
@@ -467,15 +492,16 @@ function isNavigatingAction(step) {
 // Optimistically attempts tabs.sendMessage first (sub-millisecond when content.js is already running),
 // only falling back to tabs.executeScript if the receiving end is not yet connected.
 async function sendTab(tabId, op, args, timeoutMs = 15000) {
+  const send = () => browser.tabs.sendMessage(tabId, { op, args, showCursor: op === "act" && showCursor && !paused }, { frameId: 0 });
   const run = async () => {
     try {
-      return await browser.tabs.sendMessage(tabId, { op, args }, { frameId: 0 });
+      return await send();
     } catch (initialErr) {
       const initialMsg = String(initialErr?.message || initialErr);
       if (/Receiving end does not exist|Could not establish connection/i.test(initialMsg)) {
         try {
           await browser.tabs.executeScript(tabId, { file: "/content.js", frameId: 0 });
-          return await browser.tabs.sendMessage(tabId, { op, args }, { frameId: 0 });
+          return await send();
         } catch (scriptErr) {
           throw scriptError(scriptErr);
         }
@@ -758,6 +784,8 @@ async function waitFor(tabId, { selector, text, exactText, exactValue, url, gone
   }
 }
 
+let captureSequence = 0;
+
 const methods = {
   async ping() {
     return { version: VERSION, paused, browserSession, userAgent: navigator.userAgent, exactWait: true, tabHandoff: sessions !== null };
@@ -866,24 +894,44 @@ const methods = {
   },
 
   async screenshot({ tabId, fullPage, ref, selector, frameSelector, format = "png", quality = 80, scale = 1 }) {
-    let rect;
-    if (ref !== undefined || selector) rect = await sendTab(tabId, "rectOf", { ref, selector, frameSelector });
-    else if (fullPage) rect = await sendTab(tabId, "pageRect");
-    let opts = { format, scale };
-    if (format === "jpeg") opts.quality = quality;
-    if (rect) opts.rect = rect;
-    let dataUrl = await browser.tabs.captureTab(tabId, opts);
-    if (dataUrl.length > 900_000) {
-      opts = { format: "jpeg", quality: Math.min(quality, 70), scale };
+    const crop = ref !== undefined || selector ? await sendTab(tabId, "prepareCrop", { ref, selector, frameSelector }) : null;
+    const rect = crop ? crop.rect : fullPage ? await sendTab(tabId, "pageRect") : null;
+    // Viewport captures also work on pages where no content script can run.
+    // Never inject a script just to hide a cursor that cannot be there.
+    const id = ++captureSequence;
+    const capture = async (start) => {
+      try {
+        const res = await browser.tabs.sendMessage(tabId, { op: "cursorCapture", args: { id, start } }, { frameId: 0 });
+        if (res && !res.ok) throw new Error(res.e);
+        return res?.v;
+      } catch (error) {
+        if (!isNavigationError(error)) throw error;
+      }
+    };
+    let suspended;
+    try {
+      suspended = await capture(true);
+      const opts = { format, scale };
+      if (format === "jpeg") opts.quality = quality;
       if (rect) opts.rect = rect;
-      dataUrl = await browser.tabs.captureTab(tabId, opts);
+      let dataUrl = await browser.tabs.captureTab(tabId, opts);
       if (dataUrl.length > 900_000) {
-        opts = { format: "jpeg", quality: Math.min(quality, 70), scale: Math.min(scale, 0.5) };
-        if (rect) opts.rect = rect;
+        opts.format = "jpeg";
+        opts.quality = Math.min(quality, 70);
         dataUrl = await browser.tabs.captureTab(tabId, opts);
+        if (dataUrl.length > 900_000) {
+          opts.scale = Math.min(scale, 0.5);
+          dataUrl = await browser.tabs.captureTab(tabId, opts);
+        }
+      }
+      return { dataUrl, rect };
+    } finally {
+      try {
+        if (crop?.token) await sendTab(tabId, "restoreCrop", { token: crop.token });
+      } finally {
+        if (suspended) await capture(false);
       }
     }
-    return { dataUrl, rect: rect || null };
   },
 };
 

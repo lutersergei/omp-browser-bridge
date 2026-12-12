@@ -17,6 +17,7 @@ const pauseToggle = document.getElementById("pause-toggle");
 const pauseSubtext = document.getElementById("pause-toggle-subtext");
 const evalToggle = document.getElementById("eval-toggle");
 const groupToggle = document.getElementById("group-toggle");
+const cursorToggle = document.getElementById("cursor-toggle");
 
 const tabsCount = document.getElementById("tabs-count");
 const tabList = document.getElementById("tab-list");
@@ -104,6 +105,9 @@ function renderStatus(state) {
     evalToggle.checked = isEvalAllowed;
     evalToggle.setAttribute("aria-checked", String(isEvalAllowed));
   }
+
+  cursorToggle.checked = state.showCursor;
+  cursorToggle.setAttribute("aria-checked", String(state.showCursor));
 
   if (groupToggle) {
     const isGroupTabs = state.groupTabs !== false;
@@ -324,6 +328,16 @@ pauseToggle.addEventListener("change", async () => {
     await refreshState();
   } catch (e) {
     console.error("Failed to toggle pause:", e);
+  }
+});
+
+cursorToggle.addEventListener("change", async () => {
+  try {
+    await browser.runtime.sendMessage({ type: "setShowCursor", showCursor: cursorToggle.checked });
+  } catch (e) {
+    console.error("Failed to toggle agent cursor:", e);
+  } finally {
+    await refreshState();
   }
 });
 

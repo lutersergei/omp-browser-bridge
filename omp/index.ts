@@ -2,6 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { FirefoxBridge, getSocketDir } from "./client.ts";
+import { actions, checkTableResult, validateSteps } from "./arguments.mjs";
 import { SnapshotHistory } from "./snapshot-diff.mjs";
 import { findMatchingTab, TabSelection } from "./tab-target.mjs";
 import { checkHostStatus, installHost, uninstallHost } from "../scripts/install-host.mjs";
@@ -405,7 +406,7 @@ export default function firefoxExtension(pi: ExtensionAPI) {
       "select/activate/open: match a unique existing tab by target URL or title substring. If multiple match, use an explicit tabId. " +
       "select: make tabId the current tab for other firefox_* tools without focusing it. activate: bring tab to front. close: close a tab. " +
       "Only select/act on the user's own tabs when they asked you to.",
-    parameters: z.object({
+    parameters: z.strictObject({
       action: z.enum(["list", "open", "select", "activate", "close"]).default("list"),
       tabId: z.number().int().optional().describe("Target tab id (required for close; optional for select/activate if target is given)"),
       target: z.string().optional().describe("URL or title substring to match an existing tab (for select/activate/open)"),
@@ -467,7 +468,7 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     description:
       "Navigate in the user's Firefox and (by default) return a page snapshot. With no current tab, or newTab:true, opens a background agent tab. " +
       "Pass target to borrow a unique existing tab by URL/title substring or use tabId to disambiguate. Never navigate a tab the user is reading unless they asked.",
-    parameters: z.object({
+    parameters: z.strictObject({
       url: z.string().optional().describe("URL to load"),
       action: z.enum(["back", "forward", "reload"]).optional().describe("Instead of url"),
       target: z.string().optional().describe("Borrow an existing tab matching this URL or title substring; opens a new tab if no match"),
@@ -520,11 +521,11 @@ export default function firefoxExtension(pi: ExtensionAPI) {
       "Read the current Firefox page as compact text. Interactive elements appear inline as `[N] role \"name\" …`; pass N as `ref` to firefox_act. " +
       "Refs stay valid until the page navigates. mode 'interactive' lists only refs (cheapest). scope 'viewport' limits to what is on screen. " +
       "Use selector to read part of the page, offset to page through long content.",
-    parameters: z.object({
+    parameters: z.strictObject({
       tabId,
       mode: z.enum(["page", "interactive"]).optional().describe("page (default): text with inline refs; interactive: refs only"),
       scope: z.enum(["page", "viewport"]).optional(),
-      selector: z.string().optional().describe("CSS selector of the subtree to read"),
+      selector: z.string().optional().describe("CSS selector of the subtree to read; in page mode expands contenteditable editors within it"),
       frameSelector: z.string().optional().describe("CSS selector of an iframe to read within (e.g. '#my-iframe')"),
       maxChars: z.number().int().optional().describe("Default 10000"),
       offset: z.number().int().optional().describe("Character offset for paging"),
@@ -556,18 +557,18 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     label: "Firefox Act",
     description:
       "Run one or more UI steps on a Firefox page in order (batch steps like fill→fill→click in one call). Target elements by snapshot `ref` or CSS `selector`. " +
-      "Actions: click, dblclick, hover, focus, fill (replace text), type (append keystrokes), press (value: key like Enter, Tab, Escape, Control+a; target defaults to focused element), " +
+      "Actions: click, dblclick, hover, focus, fill (replace text), type (append keystrokes), press (use value, not key: Enter, Tab, Escape, Control+a; defaults to focused element; synthetic Backspace does not natively edit contenteditable), " +
       "select (<select>; value = option text/value), check, uncheck, submit (enclosing form), scroll (value: up|down|top|bottom|pixels; page or element), " +
       "wait (selector/text to appear, or gone:true to disappear, or url substring), " +
       "upload (files: local paths, relative to the working directory; target a file input, its label, or a container holding one — hidden inputs work, " +
       "e.g. selector 'input[type=file]'; no page JavaScript needed). Stops at the first failing step. " +
       "Events are synthetic (isTrusted=false). Confirm with the user before purchases, sends, posts, deletions, uploading private files, or other consequential submits.",
-    parameters: z.object({
+    parameters: z.strictObject({
       tabId,
       steps: z
         .array(
-          z.object({
-            action: z.enum(["click", "dblclick", "hover", "focus", "fill", "type", "press", "select", "check", "uncheck", "submit", "scroll", "wait", "upload"]),
+          z.strictObject({
+            action: z.enum(actions),
             ref: z.number().int().optional(),
             selector: z.string().optional(),
             frameSelector: z.string().optional().describe("CSS selector of an iframe containing the target selector"),
@@ -590,6 +591,7 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     async execute(_id, params, signal, _onUpdate, ctx) {
       const revision = selection.revision;
       const id = requireTab(params.tabId);
+      validateSteps(params.steps);
       if (params.steps.some(step => step.exactText !== undefined || step.exactValue !== undefined)) {
         await getBridge();
         if (!supportsExactWait) throw new Error("Update the Firefox add-on to use exact waits");
@@ -628,7 +630,7 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     description:
       "Click a download link in Firefox and confirm the resulting browser download. Returns its local path, size and status; never selects a download by timing alone. " +
       "Provide expectedUrl for a button or a link whose download URL differs from its href. Downloads Firefox cannot attribute are not confirmed.",
-    parameters: z.object({
+    parameters: z.strictObject({
       tabId,
       ref: z.number().int().optional().describe("Snapshot reference for the link or button"),
       selector: z.string().optional().describe("CSS selector for the link or button"),
@@ -667,7 +669,7 @@ export default function firefoxExtension(pi: ExtensionAPI) {
       "`code` is an async function body; `return` a JSON-able value. " +
       "In scope: `document`, `window`, `page` (= window.wrappedJSObject, the page's own JS globals), `args`, `ref(n)` (element for snapshot ref n). " +
       "DOM nodes in results are summarized.",
-    parameters: z.object({
+    parameters: z.strictObject({
       code: z.string().describe("Async function body, e.g. `return [...document.querySelectorAll('h2')].map(h => h.textContent)`"),
       args: z.array(z.unknown()).optional(),
       frameSelector: z.string().optional().describe("CSS selector of an iframe to evaluate within"),
@@ -691,14 +693,15 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     name: "firefox_extract",
     label: "Firefox Extract",
     description:
-      "Read structured data from a Firefox tab without page JavaScript. kind 'table' reads one HTML table, preserving header cells, empty cells, row groups, and spans in DOM order. " +
-      "kind 'items' reads matching list items or cards: fields maps names to CSS selectors queried within each item (missing fields are null). " +
+      "Read structured data without page JavaScript. kind 'table' reports matchedTables and selects a zero-based tableIndex, preserving headers, empty cells, row groups and spans. " +
+      "kind 'items' reads text only, not attributes: fields maps names to CSS selectors within each item (':scope' or '' for the item itself; missing fields are null). " +
       "Follow nextOffset for more rows or items. A truncated row or item has clipped text or omitted cells.",
-    parameters: z.object({
+    parameters: z.strictObject({
       tabId,
       kind: z.enum(["table", "items"]),
+      tableIndex: z.number().int().min(0).optional().describe("For table only: zero-based match in DOM order (default 0); independent of row offset"),
       selector: z.string().min(1).max(1000).describe("CSS selector for the table or for each repeated item"),
-      fields: z.record(z.string().min(1).max(32), z.string().min(1).max(1000)).optional().describe("For items: up to 16 field names mapped to CSS selectors within each item"),
+      fields: z.record(z.string().min(1).max(32), z.string().max(1000)).optional().describe("For items: up to 16 names mapped to CSS selectors; :scope or empty string reads the item itself"),
       frameSelector: z.string().min(1).max(1000).optional().describe("CSS selector of a same-origin iframe to read within"),
       offset: z.number().int().min(0).optional().describe("Zero-based row or item offset"),
       limit: z.number().int().min(1).max(100).optional().describe("Rows or items per page (default 25)"),
@@ -712,7 +715,9 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     async execute(_id, params, signal) {
       const revision = selection.revision;
       const id = requireTab(params.tabId);
-      const result = await rpc<{ nextOffset: number | null }>("extract", { ...params, tabId: id }, signal);
+      if (params.kind !== "table" && params.tableIndex !== undefined) throw new Error("tableIndex requires kind table");
+      const result = await rpc<{ nextOffset: number | null; tableIndex?: number }>("extract", { ...params, tabId: id }, signal);
+      checkTableResult(params, result);
       selection.setFromTool(id, revision);
       return text(JSON.stringify(result), { tabId: id, nextOffset: result.nextOffset });
     },
@@ -724,7 +729,7 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     description:
       "Capture a Firefox tab as an image (works for background tabs). Default: visible viewport. fullPage, or crop to an element by ref/selector. " +
       "Prefer firefox_snapshot for reading; use screenshots for layout/visual questions.",
-    parameters: z.object({
+    parameters: z.strictObject({
       tabId,
       fullPage: z.boolean().optional(),
       ref: z.number().int().optional(),

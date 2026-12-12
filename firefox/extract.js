@@ -3,6 +3,8 @@
   if (typeof window.__ompExtract === "function") return;
 
   const PAGE_CHARS = 30_000;
+  const isOverlay = node => node.hasAttribute?.("data-omp-agent-overlay");
+  const isSelf = field => field === ":scope" || field === "";
 
   function selector(value, label) {
     if (typeof value !== "string" || !value.trim() || value.length > 1000) {
@@ -17,7 +19,7 @@
     }
   }
 
-  function extract({ kind, selector: target, fields, frameSelector, offset = 0, limit = 25, maxTextChars = 160 } = {}) {
+  function extract({ kind, selector: target, tableIndex, fields, frameSelector, offset = 0, limit = 25, maxTextChars = 160 } = {}) {
     selector(target, "selector");
     integer(offset, "offset", 0, Number.MAX_SAFE_INTEGER);
     integer(limit, "limit", 1, 100);
@@ -60,11 +62,19 @@
 
     if (kind === "table") {
       if (fields !== undefined) throw new Error("fields is only supported for kind items");
-      const table = root.querySelector(target);
-      if (!table || table.localName !== "table" || !table.rows) {
-        throw new Error(`Selector ${target} must match an HTML table`);
+      if (tableIndex === undefined) tableIndex = 0;
+      integer(tableIndex, "tableIndex", 0, Number.MAX_SAFE_INTEGER);
+      // The matching tables need not be siblings (e.g. GitHub wraps each table).
+      let table;
+      let matchedTables = 0;
+      for (const match of root.querySelectorAll(target)) {
+        if (match.localName !== "table" || !match.rows || isOverlay(match)) continue;
+        if (matchedTables === tableIndex) table = match;
+        matchedTables++;
       }
-      return page(table.rows, "rows", (row, index) => {
+      if (!matchedTables) throw new Error(`Selector ${target} must match an HTML table`);
+      if (!table) throw new Error(`tableIndex ${tableIndex} out of range: ${matchedTables} matching tables (0 to ${matchedTables - 1})`);
+      const result = page(table.rows, "rows", (row, index) => {
         const cells = [];
         let remaining = PAGE_CHARS - 256;
         for (const cell of row.cells) {
@@ -88,22 +98,26 @@
         // Cell array order is DOM order, not a flattened grid. In particular rowSpan: 0 spans the remaining row group.
         return { index, section: row.parentElement.localName, sectionRow: row.sectionRowIndex, cellCount: row.cells.length, cells, truncated };
       });
+      return { matchedTables, tableIndex, ...result };
     }
 
     if (kind === "items") {
+      if (tableIndex !== undefined) throw new Error("tableIndex is only supported for kind table");
       if (!fields || typeof fields !== "object" || Array.isArray(fields)) throw new Error("items requires fields as a name-to-selector object");
       const entries = Object.entries(fields);
       if (entries.length < 1 || entries.length > 16) throw new Error("items requires 1 to 16 fields");
       const probe = root.createElement("div");
       for (const [name, field] of entries) {
         if (!name.trim() || name.length > 32) throw new Error("Field names must contain 1 to 32 characters");
-        probe.querySelector(selector(field, `Field ${name}`));
+        if (!isSelf(field)) probe.querySelector(selector(field, `Field ${name}`));
       }
-      return page(root.querySelectorAll(target), "items", (item, index) => {
+      const nodes = root.querySelectorAll(target);
+      const items = Array.prototype.some.call(nodes, isOverlay) ? Array.prototype.filter.call(nodes, node => !isOverlay(node)) : nodes;
+      return page(items, "items", (item, index) => {
         const values = Object.create(null);
         for (const [name, field] of entries) {
-          const match = item.querySelector(field);
-          values[name] = match ? readText(match) : null;
+          const match = isSelf(field) ? item : item.querySelector(field);
+          values[name] = match && !isOverlay(match) ? readText(match) : null;
         }
         return { index, fields: values, truncated };
       });

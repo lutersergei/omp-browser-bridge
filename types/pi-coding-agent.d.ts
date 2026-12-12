@@ -43,7 +43,7 @@ declare module "@oh-my-pi/pi-coding-agent" {
   }
 
   export interface ZodSchemaBuilder {
-    object<T extends Record<string, ZodType<unknown>>>(shape: T): ZodType<InferZodShape<T>> & { shape: T };
+    strictObject<T extends Record<string, ZodType<unknown>>>(shape: T): ZodType<InferZodShape<T>> & { shape: T };
     string(): ZodString;
     number(): ZodNumber;
     boolean(): ZodType<boolean>;

@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-12
+
+### Added
+- **Show agent cursor**: see clicks and input targets on the page. Turn it off in the popup. The cursor stays out of snapshots, extracts and bridge screenshots.
+- **Scoped editor reads**: select a rich-text editor or its container to read headings, paragraphs and tables with normal snapshot pagination.
+- **Extraction**: select a table by zero-based `tableIndex` and check `matchedTables`. Use `:scope` or an empty field selector to read an item's own text.
+
+### Fixed
+- Unknown argument names now fail before a batch runs. `zen-bridge act --help` and `zen-bridge extract --help` describe supported fields.
+- Element screenshots preserve the page position and restore nested scroll positions after capture.
+- Clicking an editable paragraph focuses its editor instead of leaving subsequent keystrokes in a previous input.
+
 ## [0.3.1] - 2026-11-01
 ### Fixed
 - **Snapshot after iframe reload**: pruning stale element refs no longer throws `can't access dead object` when an iframe's document was destroyed; dead refs are dropped, and `resolve` reports them as stale.

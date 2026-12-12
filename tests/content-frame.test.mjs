@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
 
 test("content: container with tabindex and interactive children is not treated as a leaf interactive element", () => {
   const CONTAINER_TAGS = new Set(["div", "section", "article", "main", "aside", "header", "footer", "nav", "form", "fieldset"]);
@@ -222,7 +224,6 @@ test("content: rectOf accumulates enclosing iframe bounding rects and border/pad
 
   const targetEl = {
     ownerDocument: iframeDoc,
-    scrollIntoView: () => {},
     getBoundingClientRect: () => ({ left: 50, top: 75, width: 120, height: 40 }),
   };
 
@@ -238,36 +239,17 @@ test("content: rectOf accumulates enclosing iframe bounding rects and border/pad
     return {};
   }
 
-  function computeRectOf(el, topWin, styleResolver) {
-    el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-    const r = el.getBoundingClientRect();
-    let x = r.left;
-    let y = r.top;
-    let win = el.ownerDocument.defaultView;
-    while (win && win !== topWin && win.frameElement) {
-      const frameEl = win.frameElement;
-      const fr = frameEl.getBoundingClientRect();
-      const cs = (win.parent || topWin) ? styleResolver(frameEl) : {};
-      x += fr.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
-      y += fr.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
-      win = win.parent;
-    }
-    return {
-      x: x + topWin.scrollX,
-      y: y + topWin.scrollY,
-      width: Math.max(1, r.width),
-      height: Math.max(1, r.height),
-    };
-  }
+  topWindow.getComputedStyle = getComputedStyle;
+  iframeEl.ownerDocument = { defaultView: topWindow };
+  const document = { querySelector: () => targetEl };
+  let handle;
+  const browser = { runtime: { id: "bridge", onMessage: { addListener: fn => { handle = fn; } } } };
+  runInNewContext(readFileSync(new URL("../firefox/content.js", import.meta.url), "utf8"), { document, window: topWindow, browser });
+  return handle({ op: "prepareCrop", args: { selector: "#target" } }, { id: "bridge" }).then(({ ok, v, e }) => {
+    assert.equal(ok, true, e);
+    assert.deepEqual({ ...v.rect }, { x: 172, y: 316, width: 120, height: 40 });
+  });
 
-  const rect = computeRectOf(targetEl, topWindow, getComputedStyle);
-
-  // Expected x: 50 (el.left) + 100 (frame.left) + 4 (border) + 8 (padding) + 10 (topWin.scrollX) = 172
-  // Expected y: 75 (el.top) + 200 (frame.top) + 6 (border) + 10 (padding) + 25 (topWin.scrollY) = 316
-  assert.equal(rect.x, 172);
-  assert.equal(rect.y, 316);
-  assert.equal(rect.width, 120);
-  assert.equal(rect.height, 40);
 });
 
 test("content: key combo parsing and normalization", () => {

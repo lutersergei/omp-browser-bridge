@@ -150,7 +150,7 @@
     return clean(el.getAttribute("title") || el.getAttribute("placeholder") || el.getAttribute("name") || "");
   }
 
-  function describe(el) {
+  function describe(el, includeValue = true) {
     const role = roleOf(el) || "clickable";
     const parts = [`[${refOf(el)}] ${role}`];
     const name = nameOf(el);
@@ -171,7 +171,7 @@
       const totalOpts = el.options.length;
       const opts = [...el.options].slice(0, 5).map((o) => clean(o.text, 20));
       parts.push(`options: ${opts.join(" | ")}${totalOpts > 5 ? ` | …(${totalOpts} total)` : ""}`);
-    } else if (VALUE_ROLES.has(role)) {
+    } else if (includeValue && VALUE_ROLES.has(role)) {
       if (el.isContentEditable) {
         const v = clean(el.innerText, 200);
         if (v) parts.push(`= ${JSON.stringify(v)}`);
@@ -198,6 +198,8 @@
     return parts.join(" ");
   }
 
+  const isOverlay = node => node.hasAttribute?.("data-omp-agent-overlay");
+
   function querySelectorDeep(root, selector) {
     if (!root) return null;
     try {
@@ -206,6 +208,7 @@
     } catch {}
 
     function search(node) {
+      if (isOverlay(node)) return null;
       const shadow = node.openOrClosedShadowRoot || node.shadowRoot;
       if (shadow) {
         try {
@@ -238,6 +241,7 @@
     if (!root) return "";
     let text = root.innerText || root.textContent || "";
     function walkShadows(node) {
+      if (isOverlay(node)) return;
       const shadow = node.openOrClosedShadowRoot || node.shadowRoot;
       if (shadow) {
         text += " " + (shadow.innerText || shadow.textContent || "");
@@ -308,7 +312,7 @@
       if (node.nodeType !== 1) return;
       const el = node;
       const tag = el.localName;
-      if (SKIP.has(tag) || el.getAttribute("aria-hidden") === "true") return;
+      if (SKIP.has(tag) || isOverlay(el) || el.getAttribute("aria-hidden") === "true") return;
       if (el.inert || el.hasAttribute("inert")) return;
       if (!visible(el) || outOfView(el)) return;
 
@@ -332,11 +336,12 @@
       }
       if (isInteractive(el)) {
         refs++;
+        // A scoped read needs the editor's blocks, not a second, clipped copy of their text.
+        const expandEditor = !onlyRefs && selector && el.isContentEditable && !el.parentElement?.isContentEditable;
         if (onlyRefs) lines.push(describe(el));
-        else cur += ` ${describe(el)} `;
+        else cur += ` ${describe(el, !expandEditor)} `;
         // Custom dropdowns (Select2 etc.) put their options inside role=listbox; expose them as refs too.
-        // role=menu is not interactive, so the normal walk already reaches its menuitems.
-        if (roleOf(el) === "listbox" && el.localName !== "select" && el.querySelector("[role=option]")) {
+        if (expandEditor || (roleOf(el) === "listbox" && el.localName !== "select" && el.querySelector("[role=option]"))) {
           flush();
           walkChildren(el);
           flush();
@@ -452,7 +457,16 @@
     for (let i = 1; i <= count; i++) {
       mouse(el, "pointerdown", { buttons: 1, detail: i });
       mouse(el, "mousedown", { buttons: 1, detail: i });
-      if (i === 1) el.focus?.({ preventScroll: true });
+      if (i === 1) {
+        el.focus?.({ preventScroll: true });
+        // An editable paragraph is not a focus target. Otherwise a following
+        // untargeted key can edit the input that was focused before the click.
+        if (el.isContentEditable && el.parentElement?.isContentEditable) {
+          let editor = el.parentElement;
+          while (editor.parentElement?.isContentEditable) editor = editor.parentElement;
+          if (!editor.matches(":focus-within")) editor.focus({ preventScroll: true });
+        }
+      }
       mouse(el, "pointerup", { detail: i });
       mouse(el, "mouseup", { detail: i });
       el.click();
@@ -678,12 +692,108 @@
     const size = bytes < 1024 ? `${bytes} B` : bytes < 1048576 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / 1048576).toFixed(1)} MB`;
     return `→ ${files.map((f) => f.name).join(", ")} (${size})`;
   }
-  function act(step) {
+
+  let cursor;
+  // Overlapping captures can finish out of order or in a new document.
+  const captures = new Set();
+
+  function removeCursor() {
+    if (!cursor) return;
+    const { host, observer, port, timer } = cursor;
+    cursor = undefined;
+    clearTimeout(timer);
+    observer.disconnect();
+    host.remove();
+    port.disconnect();
+    window.removeEventListener("pagehide", removeCursor);
+  }
+
+  function mountCursor() {
+    const host = document.createElement("div");
+    host.setAttribute("data-omp-agent-overlay", "");
+    host.setAttribute("aria-hidden", "true");
+    host.inert = true;
+    const shadow = host.attachShadow({ mode: "closed" });
+    const css = document.createElement("style");
+    css.textContent = `
+      :host {
+        all: initial !important; position: fixed !important; inset: 0 !important;
+        pointer-events: none !important; z-index: 2147483647 !important;
+        overflow: hidden !important; contain: strict !important;
+      }
+      * { pointer-events: none; }
+      svg, span { position: absolute; top: 0; left: 0; }
+      svg { filter: drop-shadow(0 1px 2px #24134280); }
+      @media (prefers-reduced-motion: no-preference) {
+        svg { transition: transform 170ms cubic-bezier(.16,1,.3,1); }
+      }
+      span {
+        opacity: 0; border: 2px solid #7c3aed; outline: 1px solid white;
+        border-radius: 6px; background: #7c3aed10;
+      }
+    `;
+    const layer = document.createElement("div");
+    layer.hidden = captures.size > 0;
+    const mark = document.createElement("span");
+    const svgNS = "http://www.w3.org/2000/svg";
+    const pointer = document.createElementNS(svgNS, "svg");
+    pointer.setAttribute("width", "24");
+    pointer.setAttribute("height", "28");
+    const path = document.createElementNS(svgNS, "path");
+    path.setAttribute("d", "M2 2L22 15L13 16L9 25Z");
+    path.setAttribute("fill", "#7c3aed");
+    path.setAttribute("stroke", "white");
+    path.setAttribute("stroke-width", "2");
+    path.setAttribute("stroke-linejoin", "round");
+    pointer.append(path);
+    layer.append(mark, pointer);
+    shadow.append(css, layer);
+
+    // Stay outside the app root. Watch only its siblings, not the entire page.
+    const mount = () => {
+      if (!host.isConnected && document.documentElement) document.documentElement.append(host);
+    };
+    mount();
+    const observer = new MutationObserver(mount);
+    observer.observe(document.documentElement, { childList: true });
+    const port = browser.runtime.connect({ name: "agent-cursor" });
+    port.onDisconnect.addListener(() => {
+      if (cursor?.port === port) removeCursor();
+    });
+    window.addEventListener("pagehide", removeCursor);
+    return { host, layer, pointer, mark, observer, port };
+  }
+
+  function pointAt(el, action) {
+    const { x, y, width, height } = rectOf(el);
+    const left = x - window.scrollX;
+    const top = y - window.scrollY;
+    const cx = left + width / 2;
+    const cy = top + height / 2;
+    cursor ??= mountCursor();
+    const { pointer, mark } = cursor;
+    pointer.style.transform = `translate(${cx - 2}px, ${cy - 2}px)`;
+    const click = action === "click" || action === "dblclick";
+    mark.style.cssText = click
+      ? `left:${cx - 12}px;top:${cy - 12}px;width:20px;height:20px;border-radius:50%`
+      : `left:${left - 3}px;top:${top - 3}px;width:${width + 2}px;height:${height + 2}px`;
+    cursor.feedback?.cancel();
+    const ripple = click && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    cursor.feedback = mark.animate({
+      opacity: [1, .95, 0],
+      ...(ripple && { transform: ["scale(.4)", "scale(1.6)", "scale(2)"] }),
+    }, { duration: click ? 460 : 720, iterations: action === "dblclick" ? 2 : 1 });
+    clearTimeout(cursor.timer);
+    cursor.timer = setTimeout(removeCursor, 2500);
+  }
+
+  function act(step, showCursor) {
     const { action } = step;
     const el = resolve(step);
     if (!el && !["press", "scroll"].includes(action)) throw new Error(`${action} needs ref or selector`);
     if (el && action !== "scroll") el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     const desc = el ? describe(el) : "";
+    if (showCursor && el && action !== "upload") pointAt(el, action);
     let note = "";
     switch (action) {
       case "click":
@@ -811,9 +921,69 @@
     return gone ? !found : found;
   }
 
-  function rectOf(target) {
+  // captureTab accepts document coordinates. Only nested scrollports can clip a
+  // target outside the viewport; never move the top-level page for a crop.
+  const pendingCrops = new Map();
+
+  function revealInScrollports(el, moved) {
+    let child = el;
+    while (child) {
+      const doc = child.ownerDocument;
+      const parent = child.parentElement || child.getRootNode?.().host;
+      if (!parent || parent === doc.scrollingElement) {
+        const frame = doc.defaultView.frameElement;
+        if (!frame) return;
+        if (doc.scrollingElement) reveal(el, doc.scrollingElement, 0, 0, moved);
+        el = child = frame;
+        continue;
+      }
+      if (parent.scrollHeight > parent.clientHeight || parent.scrollWidth > parent.clientWidth) {
+        const style = doc.defaultView.getComputedStyle(parent);
+        if (style.overflowX !== "visible" || style.overflowY !== "visible") {
+          const box = parent.getBoundingClientRect();
+          reveal(el, parent, box.left + parent.clientLeft, box.top + parent.clientTop, moved);
+        }
+      }
+      child = parent;
+    }
+  }
+
+  function reveal(child, parent, left, top, moved) {
+    const r = child.getBoundingClientRect();
+    const dx = r.left - left;
+    const dy = r.top - top;
+    const x = dx < 0 || dx + r.width > parent.clientWidth ? dx : 0;
+    const y = dy < 0 || dy + r.height > parent.clientHeight ? dy : 0;
+    if (!x && !y) return;
+    const old = { left: parent.scrollLeft, top: parent.scrollTop, behavior: "instant" };
+    parent.scrollBy({ left: x, top: y, behavior: "instant" });
+    moved.push({ parent, old, left: parent.scrollLeft, top: parent.scrollTop });
+  }
+
+  function restoreCrop(moved) {
+    for (const { parent, old, left, top } of moved.reverse()) {
+      // Do not undo a user's scroll that happened during capture.
+      if (parent.isConnected && parent.scrollLeft === left && parent.scrollTop === top) parent.scrollTo(old);
+    }
+  }
+
+  function prepareCrop(target) {
     const el = resolve(target);
-    el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    const moved = [];
+    try {
+      revealInScrollports(el, moved);
+      const rect = rectOf(el);
+      if (!moved.length) return { rect };
+      const token = crypto.getRandomValues(new Uint32Array(4)).join("-");
+      pendingCrops.set(token, moved);
+      return { rect, token };
+    } catch (error) {
+      restoreCrop(moved);
+      throw error;
+    }
+  }
+
+  function rectOf(el) {
     const r = el.getBoundingClientRect();
     let x = r.left;
     let y = r.top;
@@ -872,7 +1042,13 @@
             result = snapshot(msg.args);
             break;
           case "act":
-            result = act(msg.args);
+            result = act(msg.args, msg.showCursor);
+            break;
+          case "cursorCapture":
+            if (msg.args.start) captures.add(msg.args.id);
+            else captures.delete(msg.args.id);
+            if (cursor) cursor.layer.hidden = captures.size > 0;
+            result = true;
             break;
           case "clickDownload":
             result = clickDownload(msg.args);
@@ -880,9 +1056,16 @@
           case "check":
             result = check(msg.args);
             break;
-          case "rectOf":
-            result = rectOf(msg.args);
+          case "prepareCrop":
+            result = prepareCrop(msg.args);
             break;
+          case "restoreCrop": {
+            const moved = pendingCrops.get(msg.args.token);
+            pendingCrops.delete(msg.args.token);
+            if (moved) restoreCrop(moved);
+            result = true;
+            break;
+          }
           case "pageRect":
             result = pageRect();
             break;
@@ -896,6 +1079,6 @@
     })();
   });
 
-  window.__omp = { snapshot, resolve, act, check, rectOf, pageRect, toJSONSafe, describe, querySelectorDeep, textContentDeep, eventCtor };
+  window.__omp = { snapshot, resolve, act, check, pageRect, toJSONSafe, describe, querySelectorDeep, textContentDeep, eventCtor };
 })();
 true;
