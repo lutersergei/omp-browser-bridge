@@ -1,4 +1,4 @@
-// Ambient type definitions mirroring @oh-my-pi/pi-coding-agent@18.13.2
+// Subset of the OMP extension API used by this plugin. pi.zod is not the full Zod namespace.
 declare module "@oh-my-pi/pi-coding-agent" {
   export interface ExtensionUIContext {
     setStatus(key: string, text: string | undefined): void;
@@ -43,7 +43,9 @@ declare module "@oh-my-pi/pi-coding-agent" {
   }
 
   export interface ZodSchemaBuilder {
-    strictObject<T extends Record<string, ZodType<unknown>>>(shape: T): ZodType<InferZodShape<T>> & { shape: T };
+    object<T extends Record<string, ZodType<unknown>>>(shape: T): ZodType<InferZodShape<T>> & {
+      strict(): ZodType<InferZodShape<T>>;
+    };
     string(): ZodString;
     number(): ZodNumber;
     boolean(): ZodType<boolean>;

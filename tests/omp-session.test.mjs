@@ -67,9 +67,16 @@ async function openPlugin(t, ...profiles) {
   const tools = new Map();
   const hooks = new Map();
   let command;
-  const schema = new Proxy({}, { get: () => () => schema });
+  // Only expose constructors and modifiers available on OMP's pi.zod.
+  const build = () => schema;
+  const schema = { int: build, min: build, max: build, default: build, optional: build, describe: build };
+  const zod = {
+    object: () => ({ strict: build }),
+    string: build, boolean: build, number: build, unknown: build, enum: build,
+    array: build, record: build, union: build,
+  };
   extension({
-    zod: schema, registerFlag() {}, on: (name, fn) => hooks.set(name, fn),
+    zod, registerFlag() {}, on: (name, fn) => hooks.set(name, fn),
     registerTool: tool => tools.set(tool.name, tool), registerCommand: (_name, c) => { command = c.handler; },
     getActiveTools: () => [], setActiveTools() {},
   });

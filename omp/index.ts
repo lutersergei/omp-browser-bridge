@@ -436,13 +436,13 @@ export default function firefoxExtension(pi: ExtensionAPI) {
       "select/activate/open: match a unique existing tab by target URL or title substring. If multiple match, use an explicit tabId. " +
       "select: make tabId the current tab for other firefox_* tools without focusing it. activate: bring tab to front. close: close a tab. " +
       "Only select/act on the user's own tabs when they asked you to.",
-    parameters: z.strictObject({
+    parameters: z.object({
       action: z.enum(["list", "open", "select", "activate", "close"]).default("list"),
       tabId: z.number().int().optional().describe("ID from this connection; for open, borrow this tab and require it to match target if given"),
       target: z.string().optional().describe("URL or title substring to match an existing tab (for select/activate/open)"),
       url: z.string().optional().describe("For open"),
       active: z.boolean().optional().describe("open: focus the new tab (default false)"),
-    }),
+    }).strict(),
     defaultInactive: true,
     approval: (args) => {
       const a = args as { action?: string; tabId?: number };
@@ -510,7 +510,7 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     description:
       "Navigate in the user's Firefox and (by default) return a page snapshot. With no current tab, or newTab:true, opens a background agent tab. " +
       "Pass target to borrow a unique existing tab by URL/title substring or use tabId to disambiguate. Never navigate a tab the user is reading unless they asked.",
-    parameters: z.strictObject({
+    parameters: z.object({
       url: z.string().optional().describe("URL to load"),
       action: z.enum(["back", "forward", "reload"]).optional().describe("Instead of url"),
       target: z.string().optional().describe("Borrow an existing tab matching this URL or title substring; opens a new tab if no match"),
@@ -519,7 +519,7 @@ export default function firefoxExtension(pi: ExtensionAPI) {
       snapshot: z.boolean().optional().describe("Return a page snapshot afterwards (default true)"),
       maxChars: z.number().int().optional().describe("Snapshot size cap (default 10000)"),
       timeoutMs: z.number().int().optional().describe("Load timeout (default 20000)"),
-    }),
+    }).strict(),
     defaultInactive: true,
     approval: "exec",
     async execute(_id, params, signal) {
@@ -564,7 +564,7 @@ export default function firefoxExtension(pi: ExtensionAPI) {
       "Read the current Firefox page as compact text. Interactive elements appear inline as `[N] role \"name\" …`; pass N as `ref` to firefox_act. " +
       "Refs stay valid until the page navigates. mode 'interactive' lists only refs (cheapest). scope 'viewport' limits to what is on screen. " +
       "Use selector to read part of the page, offset to page through long content.",
-    parameters: z.strictObject({
+    parameters: z.object({
       tabId,
       mode: z.enum(["page", "interactive"]).optional().describe("page (default): text with inline refs; interactive: refs only"),
       scope: z.enum(["page", "viewport"]).optional(),
@@ -573,7 +573,7 @@ export default function firefoxExtension(pi: ExtensionAPI) {
       maxChars: z.number().int().optional().describe("Default 10000"),
       offset: z.number().int().optional().describe("Character offset for paging"),
       diff: z.boolean().optional().describe("Only changes since the last snapshot of the same tab, document, scope and character window; first call returns a baseline"),
-    }),
+    }).strict(),
     defaultInactive: true,
     approval: (args: unknown) => {
       const a = args as { tabId?: number } | undefined;
@@ -627,25 +627,25 @@ export default function firefoxExtension(pi: ExtensionAPI) {
       "upload (files: local paths, relative to the working directory; target a file input, its label, or a container holding one — hidden inputs work, " +
       "e.g. selector 'input[type=file]'; no page JavaScript needed). Stops at the first failing step. " +
       "Events are synthetic (isTrusted=false). Confirm with the user before purchases, sends, posts, deletions, uploading private files, or other consequential submits.",
-    parameters: z.strictObject({
+    parameters: z.object({
       tabId,
       steps: z
         .array(
-          z.strictObject({
+          z.object({
             action: z.enum(actions),
             ref: z.number().int().optional(),
             ...waitCondition,
             value: z.string().optional(),
-            anyOf: z.array(z.strictObject({ name: z.string().min(1).max(64), ...waitCondition })).min(2).max(16).optional()
+            anyOf: z.array(z.object({ name: z.string().min(1).max(64), ...waitCondition }).strict()).min(2).max(16).optional()
               .describe("Last wait only: 2-16 uniquely named conditions sharing timeoutMs. First match in array order wins. Do not mix with other conditions."),
             files: z.array(z.string()).optional().describe("upload: local file paths"),
             timeoutMs: z.number().int().optional().describe("wait timeout (default 10000)"),
-          }),
+          }).strict(),
         )
         .min(1),
       snapshot: z.boolean().optional().describe("Return a fresh snapshot after the steps (default false)"),
       maxChars: z.number().int().optional(),
-    }),
+    }).strict(),
     defaultInactive: true,
     approval: "exec",
     async execute(_id, params, signal, _onUpdate, ctx) {
@@ -686,14 +686,14 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     description:
       "Click a download link in Firefox and confirm the resulting browser download. Returns its local path, size and status; never selects a download by timing alone. " +
       "Provide expectedUrl for a button or a link whose download URL differs from its href. Downloads Firefox cannot attribute are not confirmed.",
-    parameters: z.strictObject({
+    parameters: z.object({
       tabId,
       ref: z.number().int().optional().describe("Snapshot reference for the link or button"),
       selector: z.string().optional().describe("CSS selector for the link or button"),
       frameSelector: z.string().optional().describe("CSS selector of an iframe containing the target"),
       expectedUrl: z.string().optional().describe("Exact download URL when it cannot be inferred from the link"),
       timeoutMs: z.number().int().min(1000).max(300000).optional().describe("Maximum wait in milliseconds (default 30000)"),
-    }),
+    }).strict(),
     defaultInactive: true,
     approval: "exec",
     async execute(_id, params, signal) {
@@ -725,13 +725,13 @@ export default function firefoxExtension(pi: ExtensionAPI) {
       "`code` is an async function body; `return` a JSON-able value. " +
       "In scope: `document`, `window`, `page` (= window.wrappedJSObject, the page's own JS globals), `args`, `ref(n)` (element for snapshot ref n). " +
       "DOM nodes in results are summarized.",
-    parameters: z.strictObject({
+    parameters: z.object({
       code: z.string().describe("Async function body, e.g. `return [...document.querySelectorAll('h2')].map(h => h.textContent)`"),
       args: z.array(z.unknown()).optional(),
       frameSelector: z.string().optional().describe("CSS selector of an iframe to evaluate within"),
       tabId,
       timeoutMs: z.number().int().optional().describe("Default 15000"),
-    }),
+    }).strict(),
     defaultInactive: true,
     approval: "exec",
     async execute(_id, params, signal) {
@@ -752,20 +752,20 @@ export default function firefoxExtension(pi: ExtensionAPI) {
       "Read structured data without page JavaScript. kind 'table' reports matchedTables and selects a zero-based tableIndex, preserving headers, empty cells, row groups and spans. " +
       "kind 'items': fields maps names to CSS selectors for text (':scope' or '' for self) or {selector:'a',attr:'href'} for raw HTML attributes. Omit selector for an attribute on the item. Missing fields are null; URLs can be relative. " +
       "Follow nextOffset for more rows or items. A truncated row or item has clipped text or omitted cells.",
-    parameters: z.strictObject({
+    parameters: z.object({
       tabId,
       kind: z.enum(["table", "items"]),
       tableIndex: z.number().int().min(0).optional().describe("For table only: zero-based match in DOM order (default 0); independent of row offset"),
       selector: z.string().min(1).max(1000).describe("CSS selector for the table or for each repeated item"),
       fields: z.record(z.string().min(1).max(32), z.union([
         z.string().max(1000),
-        z.strictObject({ selector: z.string().max(1000).optional(), attr: z.string().min(1) }),
+        z.object({ selector: z.string().max(1000).optional(), attr: z.string().min(1) }).strict(),
       ])).optional().describe("For items: up to 16 text selectors or attribute descriptors, e.g. {id:{attr:'data-id'},photo:{selector:'img',attr:'src'}}"),
       frameSelector: z.string().min(1).max(1000).optional().describe("CSS selector of a same-origin iframe to read within"),
       offset: z.number().int().min(0).optional().describe("Zero-based row or item offset"),
       limit: z.number().int().min(1).max(100).optional().describe("Rows or items per page (default 25)"),
       maxTextChars: z.number().int().min(1).max(256).optional().describe("Character limit per cell or text field (default 160); attributes are not clipped"),
-    }),
+    }).strict(),
     defaultInactive: true,
     approval: (args: unknown) => {
       const a = args as { tabId?: number } | undefined;
@@ -789,14 +789,14 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     description:
       "Capture a Firefox tab as an image (works for background tabs). Default: visible viewport. fullPage, or crop to an element by ref/selector. " +
       "Prefer firefox_snapshot for reading; use screenshots for layout/visual questions.",
-    parameters: z.strictObject({
+    parameters: z.object({
       tabId,
       fullPage: z.boolean().optional(),
       ref: z.number().int().optional(),
       selector: z.string().optional(),
       frameSelector: z.string().optional().describe("CSS selector of an iframe containing the target selector"),
       format: z.enum(["png", "jpeg"]).optional().describe("Default jpeg"),
-    }),
+    }).strict(),
     defaultInactive: true,
     approval: (args: unknown) => {
       const a = args as { tabId?: number } | undefined;
