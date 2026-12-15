@@ -12,8 +12,10 @@ test("misspelled keys report the failing command or nested step and the supporte
     ["act", { steps: [click, { action: "wait", timeout: 1 }] }, /unknown field "timeout", expected: .*timeoutMs/],
     ["act", { steps: [click], diff: { max_chars: 1 } }, /act.diff: unknown field "max_chars", expected: .*maxChars/],
     ["extract", { kind: "table", tableIndex: 0.1 }, /non-negative integer/],
-    ["extract", { kind: "items", fields: { url: { attribute: "href" } } }, /extract.fields.url: unknown field "attribute", expected: selector, attr/],
-    ["extract", { kind: "items", fields: { url: { selector: "a" } } }, /attr is required/],
+    ["extract", { kind: "items", fields: { url: { attribute: "href" } } }, /extract.fields.url: unknown field "attribute", expected: selector, attr, prop/],
+    ["extract", { kind: "items", fields: { url: { selector: "a" } } }, /provide either attr or prop/],
+    ["extract", { kind: "items", fields: { img: { selector: "img", attr: "src", prop: "currentSrc" } } }, /provide either attr or prop/],
+    ["extract", { kind: "items", fields: { img: { selector: "img", prop: "outerHTML" } } }, /unknown prop "outerHTML", expected: naturalWidth/],
   ]) assert.throws(() => validateOptions(command, options), expected);
 });
 
@@ -31,6 +33,25 @@ test("explicit clearing is valid, but missing input and invalid timers cannot re
   }
 });
 
+test("scoped waits validate the capture point and require a supporting add-on before input", () => {
+  const fill = { action: "fill", selector: "#q", value: "Bach" };
+  const wait = {
+    action: "wait", scope: "#results", changed: true, loadingSelector: ".spinner",
+    anyOf: [{ name: "found", text: "Bach" }, { name: "empty", selector: ".empty" }],
+  };
+  const steps = [fill, wait];
+  assert.throws(() => checkWaitSupport({ waitAnyOf: true }, steps), /Update.*scoped waits/);
+  assert.throws(() => validateOptions("act", { steps: [wait] }), /preceding fill/);
+  for (const [options, reason] of [
+    [{ scope: "" }, /invalid scope/],
+    [{ changed: "yes" }, /boolean/],
+    [{ loadingSelector: 1 }, /invalid loadingSelector/],
+    [{ anyOf: [wait.anyOf[0], { name: "other", url: "/done" }] }, /needs selector or text/],
+    [{ anyOf: [wait.anyOf[0], { name: "other", text: "OK", frameSelector: "iframe" }] }, /outer|scoped wait/],
+  ]) assert.throws(() => validateOptions("act", { steps: [fill, { ...wait, ...options }] }), reason);
+  assert.throws(() => validateOptions("act", { steps: [fill, { action: "wait", text: "ready", changed: true }] }), /require scope/);
+});
+
 test("reject invalid alternatives before running the first click", () => {
   const click = { action: "click", selector: "#send" };
   const saved = { name: "saved", selector: "#status", exactText: "OK" };
@@ -46,7 +67,46 @@ test("reject invalid alternatives before running the first click", () => {
     [[click, { ...wait, anyOf: [dialog, { ...saved, gone: true }] }], /exact waits require/],
   ]) assert.throws(() => validateOptions("act", { steps }), expected);
   assert.throws(() => checkWaitSupport({ exactWait: true }, [click, wait]), /Update.*anyOf/);
+  assert.throws(() => checkWaitSupport({ waitAnyOf: true }, [click, wait]), /Update.*exact waits/);
   assert.throws(() => checkAttributeSupport({}, { url: { attr: "href" } }), /Update.*attributes/);
+  assert.throws(() => checkAttributeSupport({ extractAttributes: true }, { nw: { prop: "naturalWidth" } }), /Update.*properties/);
+  assert.doesNotThrow(() => checkAttributeSupport({ extractProperties: true }, { nw: { prop: "naturalWidth" } }));
+});
+
+test("image waits validate options, combinations and add-on support before any action runs", () => {
+  const click = { action: "click", selector: "#next" };
+  const decoded = { action: "wait", selector: "#imgPage", image: "decoded", previousSrc: "https://example.test/15.jpg", timeoutMs: 15_000 };
+  validateOptions("act", { steps: [click, decoded] });
+  validateOptions("act", {
+    steps: [click, {
+      action: "wait", scope: "#viewer", loadingSelector: ".spinner", timeoutMs: 5000,
+      anyOf: [{ name: "error", selector: ".err" }, { name: "ready", selector: "#imgPage", image: "decoded" }],
+    }],
+  });
+  validateOptions("extract", {
+    kind: "items", selector: "#imgPage",
+    fields: { nw: { prop: "naturalWidth" }, nh: { prop: "naturalHeight" }, done: { prop: "complete" }, src: { prop: "currentSrc" }, rw: { prop: "rectWidth" }, rh: { prop: "rectHeight" } },
+  });
+
+  for (const [steps, expected] of [
+    [[{ action: "wait", selector: "#img", image: "loaded" }], /image must be "decoded"/],
+    [[{ action: "wait", image: "decoded" }], /needs selector/],
+    [[{ action: "wait", selector: "#img", image: "decoded", gone: true }], /image waits require selector without/],
+    [[{ action: "wait", selector: "#img", image: "decoded", text: "ok" }], /image waits require selector without/],
+    [[{ action: "wait", selector: "#img", image: "decoded", exactText: "ok" }], /image waits require selector without/],
+    [[{ action: "wait", selector: "#img", previousSrc: "https://example.test/1.jpg" }], /previousSrc requires image: "decoded"/],
+    [[{ action: "wait", selector: "#img", image: "decoded", previousSrc: "" }], /previousSrc must be a non-empty string/],
+    [[{ action: "wait", selector: "#img", image: "decoded", timeoutMs: 0 }], /requires timeoutMs > 0/],
+    [[{ action: "wait", timeoutMs: 0, anyOf: [{ name: "err", selector: ".err" }, { name: "ok", selector: "#img", image: "decoded" }] }], /requires timeoutMs > 0/],
+    [[{ action: "fill", selector: "#q", value: "a" }, { action: "wait", scope: "#viewer", changed: true, selector: "#img", image: "decoded" }], /changed cannot be used with image waits/],
+    [[{ action: "fill", selector: "#q", value: "a" }, { action: "wait", scope: "#viewer", changed: true, anyOf: [{ name: "err", selector: ".err" }, { name: "ok", selector: "#img", image: "decoded" }] }], /changed cannot be used with image waits/],
+  ]) assert.throws(() => validateOptions("act", { steps }), expected);
+
+  assert.throws(() => checkWaitSupport({ waitAnyOf: true }, [click, decoded]), /Update.*decoded images/);
+  assert.throws(() => checkWaitSupport({ waitAnyOf: true }, [click, {
+    action: "wait", anyOf: [{ name: "err", selector: ".err" }, { name: "ready", selector: "#img", image: "decoded" }],
+  }]), /Update.*decoded images/);
+  assert.doesNotThrow(() => checkWaitSupport({ waitAnyOf: true, imageWait: true }, [click, decoded]));
 });
 
 test("a request for a specific table cannot silently return the first table on an old add-on", () => {

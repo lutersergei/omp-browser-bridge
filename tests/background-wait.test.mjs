@@ -136,6 +136,46 @@ test("navigation during a DOM check invalidates even the URL fallback", async ()
   }
 });
 
+test("stale results never confirm a search and timeouts preserve the completed prefix", async () => {
+  const actions = [];
+  let current = "Previous";
+  const { act } = await extension("https://example.test/", async (_, { op, args }) => {
+    if (op === "check") return { ok: true, v: { state: "ready", matched: "results", current } };
+    actions.push(args.action);
+    if (args.action === "click") return { ok: true, v: "open" };
+    assert.equal(args.watch.scope, "#results");
+    return { ok: true, v: { description: "input", before: "Previous" } };
+  });
+  const click = { action: "click", selector: "#open" };
+  const fill = { action: "fill", selector: "#q", value: "new" };
+  const wait = { action: "wait", scope: "#results", changed: true, timeoutMs: 0,
+    anyOf: [{ name: "results", selector: ".item" }, { name: "empty", selector: ".empty" }] };
+  const failure = (await act(click, fill, wait)).result;
+  assert.equal(failure.failedStep, 3);
+  assert.deepEqual(failure.steps, ["click open", "fill input"]);
+  assert.deepEqual(actions, ["click", "fill"]);
+  assert.match(failure.error, /timed out.*unchanged/);
+  assert.equal(failure.matched, undefined);
+
+  current = "New";
+  const success = (await act(fill, wait)).result;
+  assert.equal(success.matched, "results");
+  assert.equal(success.failedStep, undefined);
+});
+
+test("a later timeout and unavailable tab do not erase per-step scroll positions", async () => {
+  const scroll = { ref: 9, scrollY: 250, maxScrollY: 500, atEnd: false, settled: true };
+  const { act, tabs } = await extension("https://example.test/", async (_, { op }) => ({
+    ok: true, v: op === "act" ? { description: "list", scroll } : false,
+  }));
+  tabs.get = async () => { throw new Error("tab closed"); };
+  const { result } = await act({ action: "scroll" }, { action: "wait", selector: "#missing", timeoutMs: 0 });
+  assert.equal(result.failedStep, 2);
+  assert.deepEqual(result.scrolls, [{ step: 1, ...scroll }]);
+  assert.match(result.error, /wait timed out/);
+  assert.match(result.tabError, /tab closed/);
+});
+
 test("concurrent crops on one tab restore before the next capture, including after failure", async () => {
   let position = "original";
   const { call, tabs } = await extension("https://example.test/", async (_, { op, args }) => {
@@ -157,4 +197,101 @@ test("concurrent crops on one tab restore before the next capture, including aft
   assert.match(bad.error, /capture error/);
   assert.equal(last.result.dataUrl, "#two");
   assert.equal(position, "original");
+});
+
+test("native image waits reject timeoutMs:0, poll structured decode states, clean up waitId and hide full URLs on timeout", async () => {
+  const ops = [];
+  let checks = 0;
+  const { act, call } = await extension("https://example.test/viewer", async (_, { op, args }) => {
+    ops.push({ op, args });
+    if (op === "clearImageWait") return { ok: true, v: true };
+    if (op === "act") return { ok: true, v: "clicked" };
+    checks++;
+    if (args.selector === "#slow") return { ok: true, v: { matches: false, observed: "loading" } };
+    if (checks === 1) return { ok: true, v: { matches: false, observed: "decoding" } };
+    return { ok: true, v: { matches: true, observed: "decoded" } };
+  });
+
+  // Preflight rejects timeoutMs:0 before any click runs.
+  const rejected = await act(
+    { action: "click", selector: "#next" },
+    { action: "wait", selector: "#img", image: "decoded", timeoutMs: 0 },
+  );
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.error, /requires timeoutMs > 0/);
+  assert.deepEqual(ops, []);
+
+  // Structured { matches: false } is never treated as truthy success, and waitId is cleared afterwards.
+  const ok = await act({
+    action: "wait",
+    selector: "#img",
+    image: "decoded",
+    previousSrc: "https://archive.test/secret?token=xyz",
+    timeoutMs: 500,
+  });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.result.error, undefined);
+  assert.equal(checks, 2);
+  assert.equal(ops.at(-1).op, "clearImageWait");
+  assert.ok(ops.at(-1).args.waitId);
+
+  // Timeout reports observed state without leaking previousSrc.
+  const timedOut = await act({
+    action: "wait",
+    selector: "#slow",
+    image: "decoded",
+    previousSrc: "https://archive.test/secret?token=xyz",
+    timeoutMs: 60,
+  });
+  assert.match(timedOut.result.error, /#slow expected decoded image, last observed loading/);
+  assert.doesNotMatch(timedOut.result.error, /token=xyz/);
+  assert.equal(ops.at(-1).op, "clearImageWait");
+
+  // ping advertises the new capabilities.
+  const ping = await call("ping", {});
+  assert.equal(ping.result.imageWait, true);
+  assert.equal(ping.result.extractProperties, true);
+  assert.equal(ping.result.screenshotMetadata, true);
+});
+
+test("screenshot reports actual format, quality, scale and element clipping metadata after fallback compression", async () => {
+  const { call, tabs } = await extension("https://example.test/viewer", async (_, { op }) => {
+    if (op === "prepareCrop") {
+      return {
+        ok: true,
+        v: {
+          rect: { x: 100, y: 120, width: 900, height: 600 },
+          elementRect: { x: 100, y: -1280, width: 900, height: 2400 },
+          clipped: true,
+        },
+      };
+    }
+    return { ok: true, v: true };
+  });
+
+  let attempt = 0;
+  tabs.captureTab = async (_tabId, opts) => {
+    attempt++;
+    if (attempt === 1) return `data:image/png;base64,${"A".repeat(950_000)}`;
+    if (attempt === 2) return `data:image/jpeg;base64,${"B".repeat(950_000)}`;
+    assert.equal(opts.format, "jpeg");
+    assert.equal(opts.quality, 70);
+    assert.equal(opts.scale, 0.5);
+    return "data:image/jpeg;base64,SMALL";
+  };
+
+  const shot = await call("screenshot", { selector: "#imgPage" });
+  assert.equal(shot.ok, true);
+  assert.equal(shot.result.format, "jpeg");
+  assert.equal(shot.result.quality, 70);
+  assert.equal(shot.result.scale, 0.5);
+  assert.equal(shot.result.clipped, true);
+  assert.deepEqual(shot.result.rect, { x: 100, y: 120, width: 900, height: 600 });
+  assert.deepEqual(shot.result.elementRect, { x: 100, y: -1280, width: 900, height: 2400 });
+
+  // Viewport PNG omits quality, elementRect and clipped.
+  tabs.captureTab = async () => "data:image/png;base64,OK";
+  const vp = await call("screenshot", {});
+  assert.equal(vp.ok, true);
+  assert.deepEqual(vp.result, { dataUrl: "data:image/png;base64,OK", rect: null, format: "png", scale: 1 });
 });

@@ -5,6 +5,17 @@
   const PAGE_CHARS = 30_000;
   const isOverlay = node => node.hasAttribute?.("data-omp-agent-overlay");
   const isSelf = field => field === ":scope" || field === "";
+  const ALLOWED_FIELD_KEYS = new Set(["selector", "attr", "prop"]);
+  const isHtmlImg = node => node.localName === "img" && (!node.namespaceURI || node.namespaceURI === "http://www.w3.org/1999/xhtml");
+  // Explicit read-only getters avoid arbitrary property lookup on DOM nodes.
+  const PROP_READERS = Object.assign(Object.create(null), {
+    naturalWidth: node => isHtmlImg(node) && typeof node.naturalWidth === "number" ? node.naturalWidth : null,
+    naturalHeight: node => isHtmlImg(node) && typeof node.naturalHeight === "number" ? node.naturalHeight : null,
+    complete: node => isHtmlImg(node) ? Boolean(node.complete) : null,
+    currentSrc: node => isHtmlImg(node) ? (typeof node.currentSrc === "string" ? node.currentSrc : "") : null,
+    rectWidth: node => typeof node.getBoundingClientRect === "function" ? node.getBoundingClientRect().width : null,
+    rectHeight: node => typeof node.getBoundingClientRect === "function" ? node.getBoundingClientRect().height : null,
+  });
 
   function selector(value, label) {
     if (typeof value !== "string" || !value.trim() || value.length > 1000) {
@@ -118,22 +129,42 @@
       const columns = entries.map(([name, field]) => {
         if (!name.trim() || name.length > 32) throw new Error("Field names must contain 1 to 32 characters");
         const text = typeof field === "string";
-        const css = text ? field : (field?.selector === undefined ? ":scope" : field.selector);
-        const attr = text ? undefined : field?.attr;
-        if (!text && (typeof attr !== "string" || !attr || /[\p{Cc} "'<>/=]/u.test(attr))) {
-          throw new Error(`Field ${name} requires a valid attribute name`);
+        if (!text) {
+          if (!field || typeof field !== "object" || Array.isArray(field)) {
+            throw new Error(`Field ${name} must be a CSS selector string or descriptor object`);
+          }
+          for (const key of Object.keys(field)) {
+            if (!ALLOWED_FIELD_KEYS.has(key)) {
+              throw new Error(`Field ${name} has unknown key ${JSON.stringify(key)}, expected: selector, attr, prop`);
+            }
+          }
+        }
+        const css = text ? field : (field.selector === undefined ? ":scope" : field.selector);
+        const attr = text ? undefined : field.attr;
+        const prop = text ? undefined : field.prop;
+        if (!text) {
+          const hasAttr = attr !== undefined;
+          const hasProp = prop !== undefined;
+          if (hasAttr === hasProp) throw new Error(`Field ${name} requires either attr or prop`);
+          if (hasAttr && (typeof attr !== "string" || !attr || /[\p{Cc} "'<>/=]/u.test(attr))) {
+            throw new Error(`Field ${name} requires a valid attribute name`);
+          }
+          if (hasProp && (typeof prop !== "string" || !Object.hasOwn(PROP_READERS, prop))) {
+            throw new Error(`Field ${name} has unknown prop ${JSON.stringify(prop)}, expected: ${Object.keys(PROP_READERS).join(", ")}`);
+          }
         }
         if (!isSelf(css)) probe.querySelector(selector(css, `Field ${name}`));
-        return { name, css, attr };
+        return { name, css, attr, prop };
       });
       const nodes = root.querySelectorAll(target);
       const items = Array.prototype.some.call(nodes, isOverlay) ? Array.prototype.filter.call(nodes, node => !isOverlay(node)) : nodes;
       return page(items, "items", (item, index) => {
         const values = Object.create(null);
-        for (const { name, css, attr } of columns) {
+        for (const { name, css, attr, prop } of columns) {
           const match = isSelf(css) ? item : item.querySelector(css);
           if (!match || isOverlay(match)) values[name] = null;
-          else if (!attr) values[name] = readText(match);
+          else if (prop !== undefined) values[name] = PROP_READERS[prop](match);
+          else if (attr === undefined) values[name] = readText(match);
           else {
             if (match.type === "password" && attr.toLowerCase() === "value") throw new Error("Cannot inspect password values");
             // Keep relative URLs, whitespace and empty attributes intact. Never return a clipped URL.

@@ -266,14 +266,18 @@
     return search(root);
   }
 
-  function textContentDeep(root) {
+  function textContentDeep(root, renderedOnly = false) {
     if (!root) return "";
-    let text = root.innerText || root.textContent || "";
+    let text = renderedOnly ? (root.innerText ?? root.textContent ?? "") : (root.innerText || root.textContent || "");
     function walkShadows(node) {
       if (isOverlay(node)) return;
       const shadow = node.openOrClosedShadowRoot || node.shadowRoot;
       if (shadow) {
-        text += " " + (shadow.innerText || shadow.textContent || "");
+        if (renderedOnly) {
+          for (const child of shadow.children) {
+            if (visible(child) || contentsVisibility(child)) text += " " + (child.innerText ?? child.textContent ?? "");
+          }
+        } else text += " " + (shadow.innerText || shadow.textContent || "");
         for (const child of shadow.children) walkShadows(child);
       }
       for (const child of node.children) walkShadows(child);
@@ -709,13 +713,10 @@
   }
 
   const clippingOverflow = new Set(["auto", "scroll", "hidden", "clip"]);
+  const CLIP_EPSILON = 0.5;
 
-  function visibleArea(el, doc, win) {
-    const rect = el.getBoundingClientRect();
-    let left = Math.max(0, rect.left);
-    let top = Math.max(0, rect.top);
-    let right = Math.min(win.innerWidth, rect.right);
-    let bottom = Math.min(win.innerHeight, rect.bottom);
+  function clipToAncestors(el, box, doc) {
+    let { left, top, right, bottom } = box;
     for (let parent = composedParent(el); parent && right > left && bottom > top; parent = composedParent(parent)) {
       if (parent === doc.documentElement || parent === doc.scrollingElement) continue;
       const css = style(parent);
@@ -725,17 +726,30 @@
       if (!clipX && !clipY) continue;
       const r = parent.getBoundingClientRect();
       if (clipX) {
-        const x = r.left + parent.clientLeft;
+        const x = r.left + (parent.clientLeft || 0);
+        const w = typeof parent.clientWidth === "number" ? parent.clientWidth : r.width;
         left = Math.max(left, x);
-        right = Math.min(right, x + parent.clientWidth);
+        right = Math.min(right, x + w);
       }
       if (clipY) {
-        const y = r.top + parent.clientTop;
+        const y = r.top + (parent.clientTop || 0);
+        const h = typeof parent.clientHeight === "number" ? parent.clientHeight : r.height;
         top = Math.max(top, y);
-        bottom = Math.min(bottom, y + parent.clientHeight);
+        bottom = Math.min(bottom, y + h);
       }
     }
-    return right > left && bottom > top ? (right - left) * (bottom - top) : 0;
+    return { left, top, right, bottom };
+  }
+
+  function visibleArea(el, doc, win) {
+    const rect = el.getBoundingClientRect();
+    const box = clipToAncestors(el, {
+      left: Math.max(0, rect.left),
+      top: Math.max(0, rect.top),
+      right: Math.min(win.innerWidth, rect.right),
+      bottom: Math.min(win.innerHeight, rect.bottom),
+    }, doc);
+    return box.right > box.left && box.bottom > box.top ? (box.right - box.left) * (box.bottom - box.top) : 0;
   }
 
   function scrollTarget(el) {
@@ -780,17 +794,55 @@
     return best;
   }
 
-  function scroll(target, value) {
-    const page = target === document.scrollingElement ? window.innerHeight : target.clientHeight;
+  // Virtual lists can replace the visible rows several times after scrollBy.
+  // Wait for a quiet interval, but never block the batch on an animating page.
+  function settleScroll(target) {
+    return new Promise(resolve => {
+      let quiet;
+      const observer = new MutationObserver(changed);
+      const deadline = setTimeout(() => finish(false), 800);
+      function finish(settled) {
+        clearTimeout(deadline);
+        clearTimeout(quiet);
+        observer.disconnect();
+        resolve(settled);
+      }
+      function changed() {
+        clearTimeout(quiet);
+        const y = target.scrollTop;
+        const height = target.scrollHeight;
+        quiet = setTimeout(() => {
+          if (target.scrollTop !== y || target.scrollHeight !== height || target.getAttribute("aria-busy") === "true") changed();
+          else finish(true);
+        }, 120);
+      }
+      observer.observe(target, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ["aria-busy", "style", "hidden"] });
+      changed();
+    });
+  }
+
+  async function scroll(target, value, nested) {
+    const viewport = () => target === document.scrollingElement ? window.innerHeight : target.clientHeight;
+    const page = viewport();
     const v = value ?? "down";
     if (v === "top") target.scrollTo({ top: 0, behavior: "instant" });
     else if (v === "bottom") target.scrollTo({ top: target.scrollHeight, behavior: "instant" });
     else {
-      const dy = v === "down" ? page * 0.85 : v === "up" ? -page * 0.85 : Number(v);
+      // Leave context on both sides of a page boundary for continuity checks.
+      const dy = v === "down" ? page * 0.75 : v === "up" ? -page * 0.75 : Number(v);
       if (!Number.isFinite(dy)) throw new Error(`scroll value must be up/down/top/bottom or pixels, got ${v}`);
       target.scrollBy({ top: dy, behavior: "instant" });
     }
-    return `scrollY=${Math.round(target.scrollTop)} of ${target.scrollHeight}`;
+    const settled = await settleScroll(target);
+    if (!alive(target)) throw new Error("Scroll container was replaced; take a new snapshot");
+    const ref = refOf(target);
+    const scrollY = Math.round(target.scrollTop);
+    const maxScrollY = Math.max(0, target.scrollHeight - viewport());
+    const atEnd = target.scrollTop >= maxScrollY - 1;
+    return {
+      description: `${nested ? "nested " : ""}[${ref}] scrollY=${scrollY} maxScrollY=${maxScrollY} atEnd=${atEnd} settled=${settled}`,
+      scroll: { ref, scrollY, maxScrollY, atEnd, settled },
+    };
   }
 
   function upload(el, files) {
@@ -918,8 +970,7 @@
       const target = scrollTarget(el);
       const nested = target !== document.scrollingElement && target !== el;
       if (showCursor && target !== document.scrollingElement) pointAt(target, action);
-      const label = nested ? `nested [${refOf(target)}] ` : el ? `${describe(el)} ` : "";
-      return label + scroll(target, step.value);
+      return scroll(target, step.value, nested);
     }
     if (!el && action !== "press") throw new Error(`${action} needs ref or selector`);
     if (el) el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
@@ -991,19 +1042,174 @@
     return { documentUrl, expectedUrl: expectedUrl.href, clickedAt };
   }
 
+  function waitRoot({ scope, frameSelector }) {
+    let doc = document;
+    if (frameSelector) {
+      const frame = document.querySelector(frameSelector);
+      if (!frame) return null;
+      doc = frame.contentDocument;
+      if (!doc) throw new Error(`Cannot access frame document for ${frameSelector} (cross-origin or sandboxed)`);
+    }
+    const root = querySelectorDeep(doc, scope);
+    return root && (visible(root) || contentsVisibility(root)) ? root : null;
+  }
+
+  function regionText(root) {
+    return textContentDeep(root, true).replace(/\s+/g, " ").trim();
+  }
+
+  const imageDecodes = new WeakMap(); // Element -> Map<waitId, { src, state, expiresAt }>
+  const activeImageWaits = new Map(); // waitId -> Set<Element>
+  window.addEventListener?.("pagehide", () => activeImageWaits.clear());
+
+  function pruneDecodeEntries(el, map, now) {
+    for (const [id, entry] of map) {
+      if (entry.expiresAt <= now) {
+        map.delete(id);
+        const tracked = activeImageWaits.get(id);
+        if (tracked) {
+          tracked.delete(el);
+          if (!tracked.size) activeImageWaits.delete(id);
+        }
+      }
+    }
+  }
+
+  function clearImageWait(waitId) {
+    if (waitId === undefined) return;
+    const tracked = activeImageWaits.get(waitId);
+    if (!tracked) return;
+    activeImageWaits.delete(waitId);
+    for (const el of tracked) {
+      const map = imageDecodes.get(el);
+      if (!map) continue;
+      map.delete(waitId);
+      if (!map.size) imageDecodes.delete(el);
+    }
+  }
+
+  function startImageDecode(el, map, waitId, src, ttlMs) {
+    const entry = { src, state: "pending", expiresAt: Date.now() + ttlMs };
+    map.set(waitId, entry);
+    let tracked = activeImageWaits.get(waitId);
+    if (!tracked) {
+      tracked = new Set();
+      activeImageWaits.set(waitId, tracked);
+    }
+    tracked.add(el);
+    if (typeof el.decode !== "function") {
+      entry.state = "failed";
+      return;
+    }
+    // Keep polling non-blocking so anyOf branches and Pause remain responsive.
+    Promise.resolve()
+      .then(() => el.decode())
+      .then(
+        () => {
+          if (map.get(waitId) !== entry) return;
+          const current = typeof el.currentSrc === "string" ? el.currentSrc : "";
+          const stillReady = alive(el) && el.complete && el.naturalWidth > 0 && current === src;
+          entry.state = stillReady ? "decoded" : "failed";
+        },
+        () => {
+          if (map.get(waitId) === entry) entry.state = "failed";
+        },
+      );
+  }
+
+  function checkImage(el, { previousSrc, waitId, decodeTtlMs = 30_000 }) {
+    if (!el) return { matches: false, observed: "missing" };
+    if (!(visible(el) || contentsVisibility(el) === true)) return { matches: false, observed: "hidden" };
+    if (el.localName !== "img" || (el.namespaceURI && el.namespaceURI !== "http://www.w3.org/1999/xhtml")) {
+      return { matches: false, observed: `not-an-image (${el.localName || "node"})` };
+    }
+    const key = waitId ?? "default";
+    const drop = () => {
+      const map = imageDecodes.get(el);
+      if (map) {
+        map.delete(key);
+        if (!map.size) imageDecodes.delete(el);
+      }
+      const tracked = activeImageWaits.get(key);
+      if (tracked) {
+        tracked.delete(el);
+        if (!tracked.size) activeImageWaits.delete(key);
+      }
+    };
+    const src = typeof el.currentSrc === "string" ? el.currentSrc : "";
+    if (previousSrc !== undefined && src === previousSrc) {
+      drop();
+      return { matches: false, observed: "unchanged-src" };
+    }
+    if (!el.complete) {
+      drop();
+      return { matches: false, observed: "loading" };
+    }
+    if (!(el.naturalWidth > 0)) {
+      drop();
+      return { matches: false, observed: "broken-or-empty" };
+    }
+    const now = Date.now();
+    let map = imageDecodes.get(el);
+    if (!map) {
+      map = new Map();
+      imageDecodes.set(el, map);
+    } else {
+      pruneDecodeEntries(el, map, now);
+    }
+    const entry = map.get(key);
+    if (entry && entry.src === src) {
+      if (entry.state === "decoded") return { matches: true, observed: "decoded" };
+      if (entry.state === "pending") {
+        entry.expiresAt = now + decodeTtlMs;
+        return { matches: false, observed: "decoding" };
+      }
+      // Retry decode on the next poll tick while keeping decode-failed visible in timeout diagnostics.
+      startImageDecode(el, map, key, src, decodeTtlMs);
+      return { matches: false, observed: "decode-failed" };
+    }
+    startImageDecode(el, map, key, src, decodeTtlMs);
+    return { matches: false, observed: "decoding" };
+  }
+
+  function checkRegion(step) {
+    const root = waitRoot(step);
+    if (!root) return { state: "missing or hidden" };
+    const busy = '[aria-busy="true"]';
+    const loading = step.loadingSelector ? `${busy}, ${step.loadingSelector}` : busy;
+    if (root.matches(loading) || Array.from(root.querySelectorAll(loading)).some(el => visible(el) || contentsVisibility(el))) {
+      return { state: "loading" };
+    }
+    let matched;
+    if (step.anyOf) {
+      matched = checkAny(step.anyOf, root, step.waitId, step.decodeTtlMs).matched;
+      if (matched === null) return { state: "no outcome matched" };
+    } else {
+      const outcome = check(step, false, root);
+      if (outcome !== true && outcome?.matches !== true) {
+        return { state: typeof outcome?.observed === "string" ? outcome.observed : "no outcome matched" };
+      }
+    }
+    if (!step.changed) return { state: "ready", matched };
+    const current = regionText(root);
+    return current ? { state: "ready", matched, current } : { state: "blank" };
+  }
+
   // Evaluate alternatives against one DOM in one message, in caller-defined priority order.
-  function checkAny(conditions) {
+  function checkAny(conditions, within, waitId, decodeTtlMs) {
     for (const c of conditions) {
-      const result = check(c, true);
-      if (result === true || result.matches) return { matched: c.name };
+      if (within && c.url && location.href.includes(c.url) === !!c.gone) continue;
+      const condition = waitId !== undefined ? { ...c, waitId, decodeTtlMs } : c;
+      const result = check(condition, true, within);
+      if (result === true || result?.matches) return { matched: c.name };
     }
     return { matched: null };
   }
 
-  function check({ selector, text, exactText, exactValue, gone, frameSelector } = {}, alternative = false) {
+  function check({ selector, text, exactText, exactValue, image, previousSrc, gone, frameSelector, waitId, decodeTtlMs } = {}, alternative = false, within) {
     let found = true;
-    let root = document;
-    if (frameSelector) {
+    let root = within ?? document;
+    if (!within && frameSelector) {
       const frame = document.querySelector(frameSelector);
       if (!frame) {
         if (selector) document.querySelector(selector); // Validate CSS before treating the frame as gone.
@@ -1019,7 +1225,7 @@
     }
     if (selector) {
       let el = querySelectorDeep(root, selector);
-      if (!el && !frameSelector) {
+      if (!el && !frameSelector && !within) {
         for (const frame of document.querySelectorAll("iframe, frame")) {
           try {
             const doc = frame.contentDocument;
@@ -1030,6 +1236,7 @@
           } catch {}
         }
       }
+      if (image !== undefined) return checkImage(el, { previousSrc, waitId, decodeTtlMs });
       found = !!el && (visible(el) || contentsVisibility(el) === true);
       if (exactText !== undefined || exactValue !== undefined) {
         if (!found) return { matches: false, observed: el ? "hidden" : "missing" };
@@ -1042,9 +1249,9 @@
       }
     }
     if (found && text) {
-      const bodyText = textContentDeep(root.body || root.documentElement);
+      const bodyText = within ? textContentDeep(within, true) : textContentDeep(root.body || root.documentElement);
       found = bodyText.includes(text);
-      if (!found && !frameSelector) {
+      if (!found && !frameSelector && !within) {
         for (const frame of document.querySelectorAll("iframe, frame")) {
           try {
             const doc = frame.contentDocument;
@@ -1066,39 +1273,110 @@
   // target outside the viewport; never move the top-level page for a crop.
   const pendingCrops = new Map();
 
+  function scrollDeltaForAxis(offset, size, viewSize) {
+    if (!(viewSize > 0)) return 0;
+    if (size <= viewSize) {
+      if (offset >= 0 && offset + size <= viewSize) return 0;
+      return offset < 0 ? offset : offset + size - viewSize;
+    }
+    // Keep the caller's chosen slice when the target is larger than its container and already visible.
+    if (offset < viewSize && offset + size > 0) return 0;
+    return offset;
+  }
+
+  function revealBox(box, parent, viewLeft, viewTop, viewWidth, viewHeight, canScrollX, canScrollY, moved) {
+    const dx = canScrollX ? scrollDeltaForAxis(box.left - viewLeft, box.right - box.left, viewWidth) : 0;
+    const dy = canScrollY ? scrollDeltaForAxis(box.top - viewTop, box.bottom - box.top, viewHeight) : 0;
+    if (!dx && !dy) return box;
+    const old = { left: parent.scrollLeft, top: parent.scrollTop, behavior: "instant" };
+    parent.scrollBy({ left: dx, top: dy, behavior: "instant" });
+    const actualDx = parent.scrollLeft - old.left;
+    const actualDy = parent.scrollTop - old.top;
+    if (actualDx || actualDy) moved.push({ parent, old, left: parent.scrollLeft, top: parent.scrollTop });
+    return {
+      left: box.left - actualDx,
+      top: box.top - actualDy,
+      right: box.right - actualDx,
+      bottom: box.bottom - actualDy,
+    };
+  }
+
+  function frameContentOffset(frameEl, parentWin) {
+    const fr = frameEl.getBoundingClientRect();
+    const cs = (parentWin || window).getComputedStyle(frameEl);
+    const left = fr.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+    const top = fr.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+    const right = Number.isFinite(fr.width)
+      ? fr.left + fr.width - (parseFloat(cs.borderRightWidth) || 0) - (parseFloat(cs.paddingRight) || 0)
+      : Infinity;
+    const bottom = Number.isFinite(fr.height)
+      ? fr.top + fr.height - (parseFloat(cs.borderBottomWidth) || 0) - (parseFloat(cs.paddingBottom) || 0)
+      : Infinity;
+    return { left, top, right, bottom };
+  }
+
   function revealInScrollports(el, moved) {
+    const r = el.getBoundingClientRect();
+    let box = { left: r.left, top: r.top, right: r.left + r.width, bottom: r.top + r.height };
     let child = el;
     while (child) {
       const doc = child.ownerDocument;
-      const parent = child.parentElement || child.getRootNode?.().host;
-      if (!parent || parent === doc.scrollingElement) {
-        const frame = doc.defaultView.frameElement;
+      const win = doc?.defaultView;
+      const parent = composedParent(child);
+      if (!parent || parent === doc.documentElement || parent === doc.scrollingElement) {
+        const frame = win?.frameElement;
         if (!frame) return;
-        if (doc.scrollingElement) reveal(el, doc.scrollingElement, 0, 0, moved);
-        el = child = frame;
+        const scroller = doc.scrollingElement;
+        if (scroller && (scroller.scrollHeight > scroller.clientHeight || scroller.scrollWidth > scroller.clientWidth)) {
+          const css = style(scroller);
+          const canX = scroller.scrollWidth > scroller.clientWidth && css.overflowX !== "clip";
+          const canY = scroller.scrollHeight > scroller.clientHeight && css.overflowY !== "clip";
+          const vw = Number.isFinite(win.innerWidth) ? win.innerWidth : scroller.clientWidth;
+          const vh = Number.isFinite(win.innerHeight) ? win.innerHeight : scroller.clientHeight;
+          box = revealBox(box, scroller, 0, 0, vw, vh, canX, canY, moved);
+        }
+        if (Number.isFinite(win.innerWidth)) {
+          box = { ...box, left: Math.max(box.left, 0), right: Math.min(box.right, win.innerWidth) };
+        }
+        if (Number.isFinite(win.innerHeight)) {
+          box = { ...box, top: Math.max(box.top, 0), bottom: Math.min(box.bottom, win.innerHeight) };
+        }
+        const offset = frameContentOffset(frame, win.parent);
+        box = {
+          left: Math.max(box.left + offset.left, offset.left),
+          top: Math.max(box.top + offset.top, offset.top),
+          right: Math.min(box.right + offset.left, offset.right),
+          bottom: Math.min(box.bottom + offset.top, offset.bottom),
+        };
+        child = frame;
         continue;
       }
-      if (parent.scrollHeight > parent.clientHeight || parent.scrollWidth > parent.clientWidth) {
-        const style = doc.defaultView.getComputedStyle(parent);
-        if (style.overflowX !== "visible" || style.overflowY !== "visible") {
-          const box = parent.getBoundingClientRect();
-          reveal(el, parent, box.left + parent.clientLeft, box.top + parent.clientTop, moved);
+      const css = style(parent);
+      if (css.display !== "contents") {
+        const clipX = clippingOverflow.has(css.overflowX);
+        const clipY = clippingOverflow.has(css.overflowY);
+        const canX = clipX && css.overflowX !== "clip" && parent.scrollWidth > parent.clientWidth;
+        const canY = clipY && css.overflowY !== "clip" && parent.scrollHeight > parent.clientHeight;
+        if (clipX || clipY) {
+          const pRect = parent.getBoundingClientRect();
+          const viewLeft = pRect.left + (parent.clientLeft || 0);
+          const viewTop = pRect.top + (parent.clientTop || 0);
+          const viewWidth = typeof parent.clientWidth === "number" ? parent.clientWidth : pRect.width;
+          const viewHeight = typeof parent.clientHeight === "number" ? parent.clientHeight : pRect.height;
+          if (canX || canY) {
+            box = revealBox(box, parent, viewLeft, viewTop, viewWidth, viewHeight, canX, canY, moved);
+          }
+          // Clip the carried box so outer scrollports align the visible slice, not hidden overflow.
+          if (clipX) {
+            box = { ...box, left: Math.max(box.left, viewLeft), right: Math.min(box.right, viewLeft + viewWidth) };
+          }
+          if (clipY) {
+            box = { ...box, top: Math.max(box.top, viewTop), bottom: Math.min(box.bottom, viewTop + viewHeight) };
+          }
         }
       }
       child = parent;
     }
-  }
-
-  function reveal(child, parent, left, top, moved) {
-    const r = child.getBoundingClientRect();
-    const dx = r.left - left;
-    const dy = r.top - top;
-    const x = dx < 0 || dx + r.width > parent.clientWidth ? dx : 0;
-    const y = dy < 0 || dy + r.height > parent.clientHeight ? dy : 0;
-    if (!x && !y) return;
-    const old = { left: parent.scrollLeft, top: parent.scrollTop, behavior: "instant" };
-    parent.scrollBy({ left: x, top: y, behavior: "instant" });
-    moved.push({ parent, old, left: parent.scrollLeft, top: parent.scrollTop });
   }
 
   function restoreCrop(moved) {
@@ -1108,16 +1386,89 @@
     }
   }
 
+  function cropGeometry(el) {
+    const r = el.getBoundingClientRect();
+    const doc = el.ownerDocument || document;
+    let raw = { left: r.left, top: r.top, right: r.left + r.width, bottom: r.top + r.height };
+    let vis = clipToAncestors(el, { ...raw }, doc);
+    let win = doc.defaultView;
+    while (win && win !== window && win.frameElement) {
+      if (Number.isFinite(win.innerWidth)) {
+        vis.left = Math.max(vis.left, 0);
+        vis.right = Math.min(vis.right, win.innerWidth);
+      }
+      if (Number.isFinite(win.innerHeight)) {
+        vis.top = Math.max(vis.top, 0);
+        vis.bottom = Math.min(vis.bottom, win.innerHeight);
+      }
+      const frameEl = win.frameElement;
+      const offset = frameContentOffset(frameEl, win.parent);
+      raw = {
+        left: raw.left + offset.left,
+        top: raw.top + offset.top,
+        right: raw.right + offset.left,
+        bottom: raw.bottom + offset.top,
+      };
+      vis = {
+        left: Math.max(vis.left + offset.left, offset.left),
+        top: Math.max(vis.top + offset.top, offset.top),
+        right: Math.min(vis.right + offset.left, offset.right),
+        bottom: Math.min(vis.bottom + offset.top, offset.bottom),
+      };
+      vis = clipToAncestors(frameEl, vis, frameEl.ownerDocument || document);
+      win = win.parent;
+    }
+    const sx = window.scrollX || 0;
+    const sy = window.scrollY || 0;
+    raw = { left: raw.left + sx, top: raw.top + sy, right: raw.right + sx, bottom: raw.bottom + sy };
+    vis = { left: vis.left + sx, top: vis.top + sy, right: vis.right + sx, bottom: vis.bottom + sy };
+
+    const docEl = document.documentElement;
+    const docWidth = Math.max(docEl?.scrollWidth || 0, window.innerWidth || 0);
+    const docHeight = Math.max(docEl?.scrollHeight || 0, window.innerHeight || 0);
+    if (docWidth > 0) {
+      vis.left = Math.max(vis.left, 0);
+      vis.right = Math.min(vis.right, docWidth);
+    }
+    if (docHeight > 0) {
+      vis.top = Math.max(vis.top, 0);
+      vis.bottom = Math.min(vis.bottom, docHeight);
+    }
+
+    const width = vis.right - vis.left;
+    const height = vis.bottom - vis.top;
+    if (!(width > 0 && height > 0)) {
+      throw new Error("Target element has no visible area to capture");
+    }
+
+    const clipped =
+      vis.left - raw.left > CLIP_EPSILON ||
+      vis.top - raw.top > CLIP_EPSILON ||
+      raw.right - vis.right > CLIP_EPSILON ||
+      raw.bottom - vis.bottom > CLIP_EPSILON;
+
+    return {
+      rect: { x: vis.left, y: vis.top, width, height },
+      elementRect: {
+        x: raw.left,
+        y: raw.top,
+        width: Math.max(0, raw.right - raw.left),
+        height: Math.max(0, raw.bottom - raw.top),
+      },
+      clipped,
+    };
+  }
+
   function prepareCrop(target) {
     const el = resolve(target);
     const moved = [];
     try {
       revealInScrollports(el, moved);
-      const rect = rectOf(el);
-      if (!moved.length) return { rect };
+      const { rect, elementRect, clipped } = cropGeometry(el);
+      if (!moved.length) return { rect, elementRect, clipped };
       const token = crypto.getRandomValues(new Uint32Array(4)).join("-");
       pendingCrops.set(token, moved);
-      return { rect, token };
+      return { rect, elementRect, clipped, token };
     } catch (error) {
       restoreCrop(moved);
       throw error;
@@ -1182,9 +1533,14 @@
           case "snapshot":
             result = snapshot(msg.args);
             break;
-          case "act":
-            result = act(msg.args, msg.showCursor);
+          case "act": {
+            // Capture before the input event, including sites that update synchronously.
+            const watch = msg.args.watch;
+            const before = watch ? regionText(waitRoot(watch)) : undefined;
+            const description = await act(msg.args, msg.showCursor);
+            result = watch ? { before, description } : description;
             break;
+          }
           case "cursorCapture":
             if (msg.args.start) captures.add(msg.args.id);
             else captures.delete(msg.args.id);
@@ -1195,8 +1551,13 @@
             result = clickDownload(msg.args);
             break;
           case "check":
-            if (msg.args.expectedUrl !== undefined && location.href !== msg.args.expectedUrl) result = { stale: true };
-            else result = msg.args.anyOf ? checkAny(msg.args.anyOf) : check(msg.args);
+            if (msg.args.scope) result = checkRegion(msg.args);
+            else if (msg.args.expectedUrl !== undefined && location.href !== msg.args.expectedUrl) result = { stale: true };
+            else result = msg.args.anyOf ? checkAny(msg.args.anyOf, undefined, msg.args.waitId, msg.args.decodeTtlMs) : check(msg.args);
+            break;
+          case "clearImageWait":
+            clearImageWait(msg.args?.waitId);
+            result = true;
             break;
           case "prepareCrop":
             result = prepareCrop(msg.args);

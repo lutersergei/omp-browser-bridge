@@ -380,7 +380,8 @@ async function onHostMessage(msg, source) {
     const result = await fn(msg.params || {}, sessionKey(msg.clientId), source);
     reply = { type: "response", id: msg.id, ok: true, result };
     if (!quiet) {
-      recordActivity(msg.method, summary, true);
+      const stepError = msg.method === "act" && result.error;
+      recordActivity(msg.method, summary, !stepError, stepError || undefined);
     }
   } catch (e) {
     const errorMsg = String(e?.message || e);
@@ -392,7 +393,7 @@ async function onHostMessage(msg, source) {
   try {
     if (port === source) source.postMessage(reply);
   } catch (err) {
-    const sendErr = `Extension response failed to send (payload may exceed 1 MB limit): ${err?.message || err}`;
+    const sendErr = `Extension response failed to send: ${err?.message || err}`;
     if (!quiet) {
       recordActivity(msg.method, summary, false, sendErr);
     }
@@ -533,12 +534,15 @@ function takeStaged(ids) {
 
 async function runActSteps(tabId, steps, timeoutMs, owner) {
   const done = [];
-  let matched;
+  const result = { steps: done };
+  let before;
   for (const [i, step] of steps.entries()) {
     try {
       if (paused) throw new Error(PAUSE_ERROR);
       if (step.action === "wait") {
-        matched = await waitFor(tabId, step);
+        const matched = await waitFor(tabId, step, before);
+        before = undefined;
+        if (matched !== undefined) result.matched = matched;
         done.push(matched === undefined ? "wait ✓" : `wait ✓ matched=${JSON.stringify(matched)}`);
         continue;
       }
@@ -546,9 +550,14 @@ async function runActSteps(tabId, steps, timeoutMs, owner) {
       const load = trackLoad(tabId, timeoutMs);
       let desc;
       try {
-        desc = step.action === "upload"
+        const next = steps[i + 1];
+        const watch = next?.changed ? { scope: next.scope, frameSelector: next.frameSelector } : undefined;
+        const reply = step.action === "upload"
           ? await sendTab(tabId, "act", { ...step, files: takeStaged(step.files) }, 60000)
-          : await sendTab(tabId, "act", step);
+          : await sendTab(tabId, "act", watch ? { ...step, watch } : step);
+        if (watch) before = reply.before;
+        if (reply.scroll) (result.scrolls ??= []).push({ step: i + 1, ...reply.scroll });
+        desc = reply.description ?? reply;
       } catch (e) {
         if (!isNavigationError(e)) {
           load.cancel();
@@ -569,10 +578,18 @@ async function runActSteps(tabId, steps, timeoutMs, owner) {
       }
       done.push(`${step.action} ${desc}${note}`.trim());
     } catch (e) {
-      return { steps: done, error: `step ${i + 1} (${step.action}) failed: ${e.message}`, tab: await tabInfo(tabId, owner) };
+      result.failedStep = i + 1;
+      result.error = `step ${result.failedStep} (${step.action}) failed: ${e.message}`;
+      break;
     }
   }
-  return { steps: done, matched, tab: await tabInfo(tabId, owner) };
+  // A tab may have closed during the batch. Keep the action receipt even then.
+  try {
+    result.tab = await tabInfo(tabId, owner);
+  } catch (e) {
+    result.tabError = e.message;
+  }
+  return result;
 }
 
 // Only eval (when allowed) may use executeScript({ code }).
@@ -754,7 +771,7 @@ async function navigate({ tabId, url, action, timeoutMs = 20000 }, owner) {
 
 // A URL-only match needs no content script, even on a privileged page. Only
 // earlier DOM conditions can outrank it, so check those in one message.
-async function matchAlternatives(tabId, conditions, currentUrl) {
+async function matchAlternatives(tabId, conditions, currentUrl, waitId, decodeTtlMs) {
   let fallback;
   let candidates = conditions;
   if (currentUrl !== undefined) {
@@ -769,50 +786,88 @@ async function matchAlternatives(tabId, conditions, currentUrl) {
     }
   }
   if (!candidates.length) return fallback;
-  const result = await sendTab(tabId, "check", { anyOf: candidates, expectedUrl: currentUrl }, 3000);
+  const payload = { anyOf: candidates, expectedUrl: currentUrl };
+  if (waitId !== undefined) {
+    payload.waitId = waitId;
+    payload.decodeTtlMs = decodeTtlMs;
+  }
+  const result = await sendTab(tabId, "check", payload, 3000);
   // A redirect invalidates the URL fallback as well as the filtered DOM candidates.
   return result.stale ? undefined : result.matched ?? fallback;
 }
 
-async function waitFor(tabId, { selector, text, exactText, exactValue, url, gone, frameSelector, anyOf, timeoutMs = 10000 }) {
+let waitSequence = 0;
+
+async function waitFor(tabId, step, before) {
+  const { selector, text, exactText, exactValue, image, previousSrc, url, gone, frameSelector, scope, changed, anyOf, timeoutMs = 10000 } = step;
+  if (changed && before === undefined) throw new Error("Missing pre-input baseline; inspect the results before continuing");
   const expected = exactValue ?? exactText;
+  const hasImage = image !== undefined || anyOf?.some(c => c.image !== undefined);
+  const hasStructured = expected !== undefined || image !== undefined;
+  const waitId = hasImage ? `${browserSession}:${++waitSequence}` : undefined;
+  const decodeTtlMs = hasImage ? Math.min(Math.max(timeoutMs + 5000, 10000), 60000) : undefined;
   let observed = "not checked";
-  const needsUrl = url || anyOf?.some(c => c.url);
+  const needsUrl = !scope && (url || anyOf?.some(c => c.url));
   const deadline = Date.now() + timeoutMs;
   let pollDelay = 40;
-  // The deadline governs retries. Even timeoutMs:0 gets one complete IPC probe.
-  do {
-    if (paused) throw new Error(PAUSE_ERROR);
-    const currentUrl = needsUrl ? (await browser.tabs.get(tabId)).url : undefined;
-    try {
-      if (anyOf) {
-        const matched = await matchAlternatives(tabId, anyOf, currentUrl);
-        if (matched !== undefined) return matched;
-      } else if (!url || currentUrl.includes(url) !== !!gone) {
-        if (!selector && !text) return;
-        const args = { selector, text, exactText, exactValue, gone: !!gone, frameSelector, expectedUrl: currentUrl };
-        const result = await sendTab(tabId, "check", args, 3000);
-        if (result.stale) {
-          observed = "URL changed during check";
-        } else if (expected === undefined) {
-          if (result) return;
-        } else {
-          if (typeof result?.matches !== "boolean") throw new Error("Update the Firefox add-on to use exact waits");
-          if (result.matches) return;
-          observed = result.observed;
+  try {
+    // The deadline governs retries. Even timeoutMs:0 gets one complete IPC probe.
+    do {
+      if (paused) throw new Error(PAUSE_ERROR);
+      const currentUrl = needsUrl ? (await browser.tabs.get(tabId)).url : undefined;
+      try {
+        if (scope) {
+          const probeArgs = waitId !== undefined ? { ...step, waitId, decodeTtlMs } : step;
+          const probe = await sendTab(tabId, "check", probeArgs, 3000);
+          if (!probe?.state) throw new Error("Update the Firefox add-on to use scoped waits");
+          observed = probe.state;
+          if (probe.state === "ready") {
+            if (!changed || probe.current !== before) return probe.matched;
+            observed = "unchanged since input";
+          }
+        } else if (anyOf) {
+          const matched = await matchAlternatives(tabId, anyOf, currentUrl, waitId, decodeTtlMs);
+          if (matched !== undefined) return matched;
+        } else if (!url || currentUrl.includes(url) !== !!gone) {
+          if (!selector && !text) return;
+          const args = { selector, text, exactText, exactValue, gone: !!gone, frameSelector, expectedUrl: currentUrl };
+          if (image !== undefined) args.image = image;
+          if (previousSrc !== undefined) args.previousSrc = previousSrc;
+          if (waitId !== undefined) {
+            args.waitId = waitId;
+            args.decodeTtlMs = decodeTtlMs;
+          }
+          const result = await sendTab(tabId, "check", args, 3000);
+          if (result.stale) {
+            observed = "URL changed during check";
+          } else if (!hasStructured) {
+            if (result) return;
+          } else {
+            if (typeof result?.matches !== "boolean") {
+              throw new Error(image !== undefined ? "Update the Firefox add-on to wait for decoded images" : "Update the Firefox add-on to use exact waits");
+            }
+            if (result.matches) return;
+            observed = result.observed;
+          }
         }
+      } catch (e) {
+        if (!isNavigationError(e) && !/^Page script (timed out|returned nothing)/.test(e.message)) throw e;
       }
-    } catch (e) {
-      if (!isNavigationError(e) && !/^Page script (timed out|returned nothing)/.test(e.message)) throw e;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await sleep(Math.min(pollDelay, remaining));
+      pollDelay = Math.min(pollDelay * 1.5, 200);
+    } while (Date.now() < deadline);
+  } finally {
+    if (waitId !== undefined) {
+      Promise.resolve(browser.tabs.sendMessage(tabId, { op: "clearImageWait", args: { waitId } }, { frameId: 0 })).catch(() => {});
     }
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) break;
-    await sleep(Math.min(pollDelay, remaining));
-    pollDelay = Math.min(pollDelay * 1.5, 200);
-  } while (Date.now() < deadline);
+  }
   let detail = "";
   if (anyOf) detail = `: none matched ${JSON.stringify(anyOf.map(c => c.name))}`;
   else if (expected !== undefined) detail = `: ${selector} expected ${JSON.stringify(expected.slice(0, 160))}, last observed ${observed}`;
+  else if (image !== undefined) detail = `: ${selector} expected decoded image, last observed ${observed}`;
+  if (scope) detail += `; scope ${scope}, last observed: ${observed}`;
   throw new Error(`wait timed out after ${timeoutMs}ms${detail}`);
 }
 
@@ -821,7 +876,12 @@ const capturesByTab = new Map();
 
 const methods = {
   async ping() {
-    return { version: VERSION, paused, browserSession, userAgent: navigator.userAgent, exactWait: true, waitAnyOf: true, extractAttributes: true, tabHandoff: sessions !== null };
+    return {
+      version: VERSION, paused, browserSession, userAgent: navigator.userAgent,
+      exactWait: true, waitAnyOf: true, scopedWait: true, scrollMetrics: true,
+      extractAttributes: true, extractProperties: true, imageWait: true, screenshotMetadata: true,
+      tabHandoff: sessions !== null,
+    };
   },
 
   async stageFile({ id, name, type, data }) {
@@ -982,7 +1042,16 @@ async function captureScreenshot({ tabId, fullPage, ref, selector, frameSelector
         dataUrl = await browser.tabs.captureTab(tabId, opts);
       }
     }
-    return { dataUrl, rect };
+    const actualFormat = dataUrl.startsWith("data:image/jpeg;") ? "jpeg"
+      : dataUrl.startsWith("data:image/png;") ? "png"
+      : opts.format;
+    const result = { dataUrl, rect, format: actualFormat, scale: opts.scale };
+    if (actualFormat === "jpeg" && opts.quality !== undefined) result.quality = opts.quality;
+    if (crop) {
+      if (crop.elementRect) result.elementRect = crop.elementRect;
+      if (typeof crop.clipped === "boolean") result.clipped = crop.clipped;
+    }
+    return result;
   } finally {
     try {
       if (crop?.token) await sendTab(tabId, "restoreCrop", { token: crop.token });

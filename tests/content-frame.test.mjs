@@ -321,7 +321,51 @@ test("content: wait alternatives return the first matching name, not the first o
   assert.equal(await poll(), "error");
 });
 
-test("content: scroll finds a nested list in a fixed main but never switches away at a boundary", () => {
+test("content: scoped outcomes ignore other regions, hidden text and transient loading states", async () => {
+  const item = { offsetWidth: 100 };
+  const results = {
+    nodeType: 1, children: [], offsetWidth: 200, innerText: "Other", textContent: "Bach",
+    matches: () => false, querySelectorAll: () => [], querySelector: css => css === ".row" ? item : null,
+  };
+  const document = {
+    body: { innerText: "Bach" }, querySelectorAll: () => [], children: [],
+    querySelector: css => css === "#results" ? results : item,
+  };
+  const { handle } = loadContent(document);
+  const poll = async args => (await handle({ op: "check", args }, { id: "bridge" })).v;
+  const wait = { scope: "#results", changed: true, loadingSelector: ".spinner",
+    anyOf: [{ name: "empty", selector: ".empty" }, { name: "found", text: "Bach" }] };
+  assert.equal(await poll({ text: "Bach" }), true);
+  assert.equal((await poll(wait)).state, "no outcome matched");
+  results.innerText = "";
+  assert.equal((await poll(wait)).state, "no outcome matched");
+  results.innerText = "Bach";
+  results.matches = css => css.includes("aria-busy");
+  assert.equal((await poll(wait)).state, "loading");
+  results.matches = () => false;
+  results.querySelectorAll = css => css.includes(".spinner") ? [item] : [];
+  assert.equal((await poll(wait)).state, "loading");
+  results.querySelectorAll = () => [];
+  assert.equal((await poll(wait)).matched, "found");
+  results.innerText = "No results";
+  results.querySelector = css => css === ".empty" ? item : null;
+  assert.equal((await poll(wait)).matched, "empty");
+  document.querySelector = () => null;
+  assert.equal((await poll(wait)).state, "missing or hidden");
+});
+
+function scrollPage(doc, win) {
+  let notify;
+  class Observer {
+    constructor(fn) { notify = fn; }
+    observe() {}
+    disconnect() { notify = undefined; }
+  }
+  const { act } = loadContent(doc, win, { MutationObserver: Observer, setTimeout, clearTimeout });
+  return { act, mutate: () => notify() };
+}
+
+test("content: scroll finds a nested list in a fixed main but never switches away at a boundary", async () => {
   const win = { innerHeight: 400, innerWidth: 800, getComputedStyle: () => ({ overflowY: "auto" }) };
   const page = { clientHeight: 400, scrollHeight: 400, scrollTop: 0 };
   const list = { offsetWidth: 800, clientHeight: 200, scrollHeight: 800, scrollTop: 0 };
@@ -337,25 +381,57 @@ test("content: scroll finds a nested list in a fixed main but never switches awa
   hidden.ownerDocument = doc;
   for (const node of [main, page, list]) {
     node.ownerDocument = doc;
+    node.isConnected = true;
+    node.getAttribute = () => null;
     node.scrollBy = ({ top }) => { node.scrollTop = Math.min(node.scrollHeight - node.clientHeight, node.scrollTop + top); };
   }
-  const { act } = loadContent(doc, win);
+  const { act } = scrollPage(doc, win);
   const scroll = { action: "scroll", value: "100" };
-  assert.match(act(scroll), /nested \[1\] scrollY=100 of 800/);
-  assert.match(act({ ...scroll, selector: "main" }), /nested \[1\] scrollY=200/);
+  const first = await act(scroll);
+  assert.match(first.description, /nested \[1\] scrollY=100 maxScrollY=600/);
+  assert.equal(first.scroll.atEnd, false);
+  assert.match((await act({ ...scroll, selector: "main" })).description, /nested \[1\] scrollY=200/);
   assert.equal(page.scrollTop, 0);
   page.scrollHeight = 600;
   page.scrollTop = 200;
-  assert.match(act(scroll), /^scrollY=200 of 600/);
+  const last = await act(scroll);
+  assert.deepEqual({ ...last.scroll }, { ref: 2, scrollY: 200, maxScrollY: 200, atEnd: true, settled: true });
   assert.equal(list.scrollTop, 200);
 });
 
-test("content: auto-scroll reaches a shadow list, but explicit overflow:hidden scrolls its own box", () => {
+test("content: virtual rows settle before sampling the new extent and allow ref reuse", async () => {
+  const win = { innerHeight: 600, getComputedStyle: () => ({ overflowY: "auto" }) };
+  const doc = { defaultView: win };
+  const list = {
+    ownerDocument: doc, scrollTop: 0, scrollHeight: 350, clientHeight: 200,
+    isConnected: true, getAttribute: () => null,
+    scrollBy({ top }) { this.scrollTop = Math.min(this.scrollHeight - this.clientHeight, this.scrollTop + top); },
+  };
+  doc.querySelector = () => list;
+  const { act, mutate } = scrollPage(doc, win);
+  const movement = act({ action: "scroll", selector: "#list" });
+  queueMicrotask(() => {
+    list.scrollHeight = 600;
+    mutate();
+    list.scrollTop = 160;
+    mutate();
+  });
+  const { scroll } = await movement;
+  assert.deepEqual({ ...scroll }, { ref: 1, scrollY: 160, maxScrollY: 400, atEnd: false, settled: true });
+  const next = await act({ action: "scroll", ref: scroll.ref });
+  assert.equal(next.scroll.scrollY, 310);
+  list.getAttribute = () => "true";
+  const final = (await act({ action: "scroll", ref: scroll.ref })).scroll;
+  assert.equal(final.atEnd, true);
+  assert.equal(final.settled, false);
+});
+
+test("content: auto-scroll reaches a shadow list, but explicit overflow:hidden scrolls its own box", async () => {
   const win = { innerHeight: 500, innerWidth: 800, getComputedStyle: node => ({ overflowY: node.overflow }) };
   const doc = { defaultView: win, scrollingElement: { scrollHeight: 500 }, elementFromPoint: () => null };
   function box(overflow) {
     return {
-      ownerDocument: doc, scrollTop: 0, clientHeight: 200, scrollHeight: 800, offsetWidth: 100,
+      ownerDocument: doc, isConnected: true, scrollTop: 0, clientHeight: 200, scrollHeight: 800, offsetWidth: 100,
       overflow, children: [], getAttribute: () => null, hasAttribute: () => false,
       getBoundingClientRect: () => ({ left: 0, right: 800, top: 0, bottom: 200 }),
       scrollBy({ top }) { this.scrollTop += top; },
@@ -366,21 +442,21 @@ test("content: auto-scroll reaches a shadow list, but explicit overflow:hidden s
   main.children.push({ children: [], shadowRoot: { children: [list] } });
   doc.querySelectorAll = () => [main];
   doc.querySelector = () => main;
-  const { act } = loadContent(doc, win);
-  act({ action: "scroll", value: "80" });
+  const { act } = scrollPage(doc, win);
+  await act({ action: "scroll", value: "80" });
   assert.deepEqual([main.scrollTop, list.scrollTop], [0, 80]);
-  act({ action: "scroll", selector: "main", value: "123" });
+  await act({ action: "scroll", selector: "main", value: "123" });
   assert.deepEqual([main.scrollTop, list.scrollTop], [123, 80]);
 });
 
-test("content: scroll fallback ranks the visible area inside both ordinary and shadow clip ancestors", () => {
+test("content: scroll fallback ranks the visible area inside both ordinary and shadow clip ancestors", async () => {
   const win = { innerHeight: 500, innerWidth: 800, getComputedStyle: el => ({ ...el.css }) };
   const doc = {
     defaultView: win, scrollingElement: { scrollHeight: 500 }, elementFromPoint: () => null,
   };
   function box([left, top, right, bottom], css, ...children) {
     const el = {
-      ownerDocument: doc, css, children, offsetWidth: right - left, clientWidth: right - left,
+      ownerDocument: doc, isConnected: true, css, children, offsetWidth: right - left, clientWidth: right - left,
       clientHeight: bottom - top, clientLeft: 0, clientTop: 0,
       scrollHeight: css.overflowY === "auto" ? 800 : bottom - top, scrollTop: 0,
       getBoundingClientRect: () => ({ left, top, right, bottom }),
@@ -400,15 +476,15 @@ test("content: scroll fallback ranks the visible area inside both ordinary and s
   const main = box([0, 0, 800, 500], {}, verticalClip, host, visible);
   doc.querySelectorAll = () => [main];
   doc.querySelector = () => fullyClipped;
-  const { act } = loadContent(doc, win);
+  const { act } = scrollPage(doc, win);
   const scroll = { action: "scroll", value: "80" };
 
-  act(scroll);
+  await act(scroll);
   assert.deepEqual([fullyClipped.scrollTop, partlyClipped.scrollTop, visible.scrollTop], [0, 0, 80]);
   main.children.pop();
-  act(scroll);
+  await act(scroll);
   assert.deepEqual([fullyClipped.scrollTop, partlyClipped.scrollTop], [0, 80]);
-  act({ ...scroll, selector: "#fully-clipped" });
+  await act({ ...scroll, selector: "#fully-clipped" });
   assert.equal(fullyClipped.scrollTop, 80);
 });
 
@@ -639,4 +715,306 @@ test("content: <details>/<summary> expanded/collapsed state and inert element sk
 
   walk(tree);
   assert.deepEqual(walked, ["root", "active"]);
+});
+
+test("content: prepareCrop preserves scroll slice of oversized element, clips to nested containers and detects subpixel tolerance", async () => {
+  const win = {
+    scrollX: 0, scrollY: 0, innerWidth: 1200, innerHeight: 800,
+    getComputedStyle: el => ({ display: "block", overflowX: "visible", overflowY: "visible", ...el.css }),
+  };
+  const doc = {
+    defaultView: win,
+    documentElement: { scrollWidth: 1200, scrollHeight: 30000 },
+  };
+  doc.scrollingElement = doc.documentElement;
+
+  const container = {
+    ownerDocument: doc, isConnected: true,
+    css: { overflowX: "auto", overflowY: "auto" },
+    clientLeft: 2, clientTop: 2, clientWidth: 900, clientHeight: 600,
+    scrollWidth: 900, scrollHeight: 2400, scrollLeft: 0, scrollTop: 1400,
+    getBoundingClientRect: () => ({ left: 100, top: 120, width: 904, height: 604 }),
+    scrollBy({ left = 0, top = 0 }) {
+      this.scrollLeft = Math.max(0, Math.min(this.scrollWidth - this.clientWidth, this.scrollLeft + left));
+      this.scrollTop = Math.max(0, Math.min(this.scrollHeight - this.clientHeight, this.scrollTop + top));
+    },
+    scrollTo({ left = 0, top = 0 }) {
+      this.scrollLeft = left;
+      this.scrollTop = top;
+    },
+  };
+  const bigImg = {
+    ownerDocument: doc, parentElement: container, isConnected: true,
+    getBoundingClientRect: () => ({
+      left: 102 - container.scrollLeft,
+      top: 122 - container.scrollTop,
+      width: 900,
+      height: 2400,
+    }),
+  };
+  const subpixelFit = {
+    ownerDocument: doc, parentElement: container, isConnected: true,
+    getBoundingClientRect: () => ({ left: 101.7, top: 121.7, width: 900.6, height: 600.6 }),
+  };
+  const deepBelowFold = {
+    ownerDocument: doc, parentElement: doc.documentElement, isConnected: true,
+    getBoundingClientRect: () => ({ left: 50, top: 20000, width: 400, height: 300 }),
+  };
+  const partialChild = {
+    ownerDocument: doc, parentElement: container, isConnected: true,
+    getBoundingClientRect: () => ({
+      left: 102 - container.scrollLeft,
+      top: 122 + 1950 - container.scrollTop,
+      width: 200,
+      height: 100,
+    }),
+  };
+  const clipOnly = {
+    ownerDocument: doc, isConnected: true,
+    css: { overflowX: "clip", overflowY: "clip" },
+    clientLeft: 0, clientTop: 0, clientWidth: 100, clientHeight: 100,
+    scrollWidth: 300, scrollHeight: 300, scrollLeft: 0, scrollTop: 0,
+    getBoundingClientRect: () => ({ left: 10, top: 10, width: 100, height: 100 }),
+    scrollBy() { throw new Error("overflow: clip must never be scrolled"); },
+  };
+  const hiddenByClip = {
+    ownerDocument: doc, parentElement: clipOnly, isConnected: true,
+    getBoundingClientRect: () => ({ left: 150, top: 150, width: 80, height: 80 }),
+  };
+  const partialInClip = {
+    ownerDocument: doc, parentElement: clipOnly, isConnected: true,
+    getBoundingClientRect: () => ({ left: 60, top: 60, width: 80, height: 80 }),
+  };
+
+  doc.querySelector = sel => ({
+    "#big": bigImg,
+    "#subpixel": subpixelFit,
+    "#deep": deepBelowFold,
+    "#partial": partialChild,
+    "#hidden-clip": hiddenByClip,
+    "#partial-clip": partialInClip,
+  })[sel] ?? null;
+
+  const { handle } = loadContent(doc, win);
+  const crop = selector => handle({ op: "prepareCrop", args: { selector } }, { id: "bridge" });
+
+  // 1. Oversized image scrolled to middle: scrollTop stays at 1400, rect clipped to container, elementRect intact.
+  const big = await crop("#big");
+  assert.equal(big.ok, true, big.e);
+  assert.equal(container.scrollTop, 1400);
+  assert.equal(big.v.token, undefined);
+  assert.equal(big.v.clipped, true);
+  assert.deepEqual({ ...big.v.rect }, { x: 102, y: 122, width: 900, height: 600 });
+  assert.deepEqual({ ...big.v.elementRect }, { x: 102, y: 122 - 1400, width: 900, height: 2400 });
+
+  // 2. Subpixel overflow within 0.5 px per edge is not reported as clipped.
+  const sub = await crop("#subpixel");
+  assert.equal(sub.ok, true, sub.e);
+  assert.equal(sub.v.clipped, false);
+
+  // 3. Deep below-the-fold element past 16384 px is not clipped by viewport or pageRect cap.
+  const deep = await crop("#deep");
+  assert.equal(deep.ok, true, deep.e);
+  assert.equal(deep.v.clipped, false);
+  assert.deepEqual({ ...deep.v.rect }, { x: 50, y: 20000, width: 400, height: 300 });
+
+  // 4. Small partially hidden element scrolls minimally into view and restores afterwards.
+  const part = await crop("#partial");
+  assert.equal(part.ok, true, part.e);
+  assert.equal(container.scrollTop, 1450);
+  assert.equal(part.v.clipped, false);
+  assert.deepEqual({ ...part.v.rect }, { x: 102, y: 622, width: 200, height: 100 });
+  await handle({ op: "restoreCrop", args: { token: part.v.token } }, { id: "bridge" });
+  assert.equal(container.scrollTop, 1400);
+
+  // 5. overflow: clip is never scrolled; partial crop succeeds with clipped:true, empty crop fails cleanly.
+  const pc = await crop("#partial-clip");
+  assert.equal(pc.ok, true, pc.e);
+  assert.equal(pc.v.clipped, true);
+  assert.deepEqual({ ...pc.v.rect }, { x: 60, y: 60, width: 50, height: 50 });
+
+  const empty = await crop("#hidden-clip");
+  assert.equal(empty.ok, false);
+  assert.match(empty.e, /no visible area/);
+});
+
+test("content: prepareCrop aligns outer scrollport to the inner clipped slice and clips iframe viewport", async () => {
+  const win = {
+    scrollX: 0, scrollY: 0, innerWidth: 1200, innerHeight: 800,
+    getComputedStyle: el => ({ display: "block", overflowX: "visible", overflowY: "visible", ...el.css }),
+  };
+  const doc = {
+    defaultView: win,
+    documentElement: { scrollWidth: 1200, scrollHeight: 2000 },
+  };
+  doc.scrollingElement = doc.documentElement;
+
+  const outer = {
+    ownerDocument: doc, parentElement: doc.documentElement, isConnected: true,
+    css: { overflowX: "hidden", overflowY: "auto" },
+    clientLeft: 0, clientTop: 0, clientWidth: 600, clientHeight: 400,
+    scrollWidth: 600, scrollHeight: 1200, scrollLeft: 0, scrollTop: 0,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 600, height: 400 }),
+    scrollBy({ top = 0 }) { this.scrollTop = Math.max(0, Math.min(800, this.scrollTop + top)); },
+    scrollTo({ top = 0 }) { this.scrollTop = top; },
+  };
+  const inner = {
+    ownerDocument: doc, parentElement: outer, isConnected: true,
+    css: { overflowX: "hidden", overflowY: "auto" },
+    clientLeft: 0, clientTop: 0, clientWidth: 500, clientHeight: 300,
+    scrollWidth: 500, scrollHeight: 2000, scrollLeft: 0, scrollTop: 1000,
+    getBoundingClientRect: () => ({ left: 20, top: 500 - outer.scrollTop, width: 500, height: 300 }),
+    scrollBy({ top = 0 }) { this.scrollTop = Math.max(0, Math.min(1700, this.scrollTop + top)); },
+    scrollTo({ top = 0 }) { this.scrollTop = top; },
+  };
+  const nestedImg = {
+    ownerDocument: doc, parentElement: inner, isConnected: true,
+    getBoundingClientRect: () => ({ left: 20, top: (500 - outer.scrollTop) - inner.scrollTop, width: 500, height: 2000 }),
+  };
+
+  // Frame whose target extends past the iframe viewport.
+  const frameEl = {
+    ownerDocument: doc, parentElement: doc.documentElement, isConnected: true,
+    css: { borderLeftWidth: "2px", borderTopWidth: "2px", borderRightWidth: "2px", borderBottomWidth: "2px", paddingLeft: "0px", paddingTop: "0px", paddingRight: "0px", paddingBottom: "0px" },
+    getBoundingClientRect: () => ({ left: 50, top: 60, width: 304, height: 204 }),
+  };
+  const frameWin = {
+    frameElement: frameEl, parent: win, innerWidth: 300, innerHeight: 200,
+    getComputedStyle: () => ({ display: "block", overflowX: "visible", overflowY: "visible" }),
+  };
+  const frameDoc = { defaultView: frameWin, documentElement: {} };
+  const frameTarget = {
+    ownerDocument: frameDoc, parentElement: frameDoc.documentElement, isConnected: true,
+    getBoundingClientRect: () => ({ left: 200, top: 150, width: 200, height: 150 }),
+  };
+
+  doc.querySelector = sel => ({ "#nested": nestedImg, "#frame-target": frameTarget })[sel] ?? null;
+
+  const { handle } = loadContent(doc, win);
+
+  // Outer scrolls only enough to reveal inner's visible 300 px box (scrollTop = 400), while inner keeps scrollTop = 1000.
+  const nested = await handle({ op: "prepareCrop", args: { selector: "#nested" } }, { id: "bridge" });
+  assert.equal(nested.ok, true, nested.e);
+  assert.equal(inner.scrollTop, 1000);
+  assert.equal(outer.scrollTop, 400);
+  assert.equal(nested.v.clipped, true);
+  assert.deepEqual({ ...nested.v.rect }, { x: 20, y: 100, width: 500, height: 300 });
+  await handle({ op: "restoreCrop", args: { token: nested.v.token } }, { id: "bridge" });
+  assert.equal(outer.scrollTop, 0);
+  assert.equal(inner.scrollTop, 1000);
+
+  // Frame viewport clips the target to [200..300] x [150..200] before offsetting by frame rect + border.
+  const framed = await handle({ op: "prepareCrop", args: { selector: "#frame-target" } }, { id: "bridge" });
+  assert.equal(framed.ok, true, framed.e);
+  assert.equal(framed.v.clipped, true);
+  assert.deepEqual({ ...framed.v.rect }, { x: 252, y: 212, width: 100, height: 50 });
+  assert.deepEqual({ ...framed.v.elementRect }, { x: 252, y: 212, width: 200, height: 150 });
+});
+
+test("content: image:decoded tracks lifecycle, previousSrc, stale decode, retry, concurrency and anyOf without blocking", async () => {
+  const deferred = () => {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  };
+
+  let target = null;
+  const alertEl = { localName: "div", offsetWidth: 0, offsetHeight: 0, getClientRects: () => [] };
+  const doc = {
+    children: [],
+    querySelector: sel => sel === "#imgPage" ? target : sel === ".load-error" ? alertEl : null,
+    querySelectorAll: () => [],
+  };
+  const { handle } = loadContent(doc);
+  const poll = async args => {
+    const res = await handle({ op: "check", args }, { id: "bridge" });
+    assert.equal(res.ok, true, res.e);
+    return res;
+  };
+
+  // missing -> hidden -> not-an-image
+  assert.deepEqual({ ...(await poll({ selector: "#imgPage", image: "decoded", waitId: "w1" })).v }, { matches: false, observed: "missing" });
+  target = { localName: "div", offsetWidth: 0, offsetHeight: 0, getClientRects: () => [] };
+  assert.deepEqual({ ...(await poll({ selector: "#imgPage", image: "decoded", waitId: "w1" })).v }, { matches: false, observed: "hidden" });
+  target.offsetWidth = 100;
+  assert.deepEqual({ ...(await poll({ selector: "#imgPage", image: "decoded", waitId: "w1" })).v }, { matches: false, observed: "not-an-image (div)" });
+
+  // unchanged-src -> loading -> broken-or-empty
+  let decodeCalls = [];
+  const img = {
+    localName: "img",
+    namespaceURI: "http://www.w3.org/1999/xhtml",
+    isConnected: true,
+    offsetWidth: 400,
+    complete: true,
+    naturalWidth: 2000,
+    currentSrc: "https://archive.test/15.jpg",
+    decode() {
+      const d = deferred();
+      decodeCalls.push(d);
+      return d.promise;
+    },
+  };
+  target = img;
+
+  assert.deepEqual(
+    { ...(await poll({ selector: "#imgPage", image: "decoded", previousSrc: "https://archive.test/15.jpg", waitId: "w1" })).v },
+    { matches: false, observed: "unchanged-src" },
+  );
+  assert.equal(decodeCalls.length, 0);
+
+  img.currentSrc = "https://archive.test/16.jpg";
+  img.complete = false;
+  assert.deepEqual({ ...(await poll({ selector: "#imgPage", image: "decoded", previousSrc: "https://archive.test/15.jpg", waitId: "w1" })).v }, { matches: false, observed: "loading" });
+
+  img.complete = true;
+  img.naturalWidth = 0;
+  assert.deepEqual({ ...(await poll({ selector: "#imgPage", image: "decoded", waitId: "w1" })).v }, { matches: false, observed: "broken-or-empty" });
+
+  // Start decode; anyOf error branch is not blocked while decoding is pending.
+  img.naturalWidth = 2000;
+  assert.deepEqual({ ...(await poll({ selector: "#imgPage", image: "decoded", waitId: "w1" })).v }, { matches: false, observed: "decoding" });
+  assert.equal(decodeCalls.length, 1);
+  alertEl.offsetWidth = 100;
+  const errWin = await poll({
+    waitId: "w1",
+    anyOf: [
+      { name: "ready", selector: "#imgPage", image: "decoded" },
+      { name: "error", selector: ".load-error" },
+    ],
+  });
+  assert.equal(errWin.v.matched, "error");
+  assert.equal(decodeCalls.length, 1, "Same waitId and src reuses the in-flight decode");
+
+  // Failed decode reports decode-failed and schedules a retry; retry success confirms decoded.
+  decodeCalls[0].reject(new Error("transient decode error"));
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual({ ...(await poll({ selector: "#imgPage", image: "decoded", waitId: "w1" })).v }, { matches: false, observed: "decode-failed" });
+  assert.equal(decodeCalls.length, 2);
+
+  // Concurrent waitId w2 does not evict w1.
+  assert.deepEqual({ ...(await poll({ selector: "#imgPage", image: "decoded", waitId: "w2" })).v }, { matches: false, observed: "decoding" });
+  assert.equal(decodeCalls.length, 3);
+  decodeCalls[1].resolve();
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual({ ...(await poll({ selector: "#imgPage", image: "decoded", waitId: "w1" })).v }, { matches: true, observed: "decoded" });
+  assert.deepEqual({ ...(await poll({ selector: "#imgPage", image: "decoded", waitId: "w2" })).v }, { matches: false, observed: "decoding" });
+
+  // Stale promise from previous src cannot confirm a new src.
+  img.currentSrc = "https://archive.test/17.jpg";
+  assert.deepEqual({ ...(await poll({ selector: "#imgPage", image: "decoded", waitId: "w2" })).v }, { matches: false, observed: "decoding" });
+  decodeCalls[2].resolve(); // old src promise for w2
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual({ ...(await poll({ selector: "#imgPage", image: "decoded", waitId: "w2" })).v }, { matches: false, observed: "decoding" });
+
+  // Disconnecting the image invalidates a resolving decode.
+  img.isConnected = false;
+  decodeCalls[3].resolve();
+  await new Promise(r => setImmediate(r));
+  img.isConnected = true;
+  assert.deepEqual({ ...(await poll({ selector: "#imgPage", image: "decoded", waitId: "w2" })).v }, { matches: false, observed: "decode-failed" });
+
+  // clearImageWait cleans up w1 so a subsequent check re-runs decode.
+  await handle({ op: "clearImageWait", args: { waitId: "w1" } }, { id: "bridge" });
+  assert.deepEqual({ ...(await poll({ selector: "#imgPage", image: "decoded", waitId: "w1" })).v }, { matches: false, observed: "decoding" });
 });

@@ -121,8 +121,8 @@ When enabled, the following tools become active in `omp`:
 | `firefox_snapshot` | `read` (agent tabs)<br>`exec` (user tabs) | Read text with numbered element refs. In page mode, select an editor or its container to read contenteditable blocks instead of the short preview. Use `diff: true` to see changed lines of the same tab, selector, frame and character window since the previous snapshot. First read, navigation or eviction returns a new baseline. A reordered list returns the current window to preserve order. |
 | `firefox_act` | `exec` | Batch clicks, typing, scrolling, waits, uploads and other interactions. Use `wait` with `selector` and `exactText` or `exactValue` to confirm a specific visible element. A timeout reports what was observed and does not retry the action. `press` takes `value`, not `key`. Synthetic events do not trigger native contenteditable editing: check the resulting text instead of assuming Backspace deleted it. `upload` accepts local paths (up to 50 MB per step) without page JavaScript. |
 | `firefox_eval` | `exec`<br>*(Requires popup opt-in)* | Execute async JavaScript within content script scope (`document`, `window`, and `page` = `window.wrappedJSObject` available). Disabled until "Allow page JavaScript" is toggled in the popup. |
-| `firefox_screenshot` | `read` (agent tabs)<br>`exec` (user tabs) | Capture the viewport, full page, or an element without moving the page (add-on 0.3.2+). |
-| `firefox_extract` | Same as reading the tab | Read a table (`kind:"table", selector:"article table", tableIndex:1` for the second match). Add-on 0.3.2+ reports `matchedTables` and zero-based `tableIndex` (default 0); `offset` pages rows within that table. `kind:"items"` accepts text selectors (`:scope` or `""` for the item itself) and, since 0.3.3, raw attribute fields. Missing fields are `null`. |
+| `firefox_screenshot` | `read` (agent tabs)<br>`exec` (user tabs) | Capture the viewport, full page, or an element without moving the page (clips to nested scrollports and reports `clipped`, `elementRect`, `format`, `quality`, `scale`). |
+| `firefox_extract` | Same as reading the tab | Read a table (`kind:"table", selector:"article table", tableIndex:1` for the second match). Reports `matchedTables` and zero-based `tableIndex` (default 0); `offset` pages rows within that table. `kind:"items"` accepts text selectors (`:scope` or `""` for the item itself), raw attribute fields (`{attr}`), and read-only element metrics (`{prop}`: `naturalWidth`, `naturalHeight`, `complete`, `currentSrc`, `rectWidth`, `rectHeight`). Missing fields or inapplicable image metrics are `null`. |
 | `firefox_download` | `exec` | Click an HTTP(S) download link by `ref` or `selector` and confirm the local path, size and status. For a button supply `expectedUrl`. Firefox does not identify the initiating tab; a missing source referrer, multiple matching downloads or a timeout cannot confirm success. Do not retry the click automatically. |
 
 ### Reading cards and waiting for outcomes (0.3.3+)
@@ -163,6 +163,40 @@ Use 2-16 unique names and one shared timeout. The first currently matching condi
 Inspect `matched` before continuing: even an error message is a successful match. If the CLI can't read the comparison region after the action, it preserves the result and reports `diff: null` with `diffError`. Don't resubmit the form to recover a missing comparison.
 
 `scroll` prefers the page or specified container, including an explicit `overflow: hidden` target that can scroll programmatically. In fixed layouts it looks for a visible list in the visible main region or specified container, including shadow trees. `nested [N]` identifies the actual scroller; pass `ref:N` to keep using it. Reaching the end of a scrollable page does not switch lists.
+
+### Search results, partial batches and virtual lists
+
+Check `zen-bridge status` for `scopedWait` and `scrollMetrics`. The same steps work in `firefox_act`.
+
+```json
+{
+  "steps": [
+    { "action": "fill", "selector": "#search", "value": "Bach" },
+    { "action": "wait", "scope": "#results", "changed": true, "loadingSelector": ".spinner",
+      "anyOf": [
+        { "name": "empty", "selector": ".no-results" },
+        { "name": "found", "selector": ".row", "text": "Bach" }
+      ]
+    }
+  ]
+}
+```
+
+Set `scope` to the narrowest CSS region containing the list and its empty state. Without it, `text` still searches the document. Within it, `text` searches the region and `selector` targets a descendant. For an iframe put `frameSelector` on the outer wait. A missing region, visible loading marker or `aria-busy="true"` is not a result. Use an explicit empty marker rather than inferring emptiness from missing rows.
+
+`changed:true` requires different nonblank visible text from immediately before the preceding `fill` or `type`. Even a synchronous update is observed. Identical results time out; a DOM change alone cannot identify a network request. Use a query-specific match if available.
+
+If step 3 times out, the CLI exits 1 with JSON on stderr containing `error`, `failedStep: 3` and the completed `steps`. Inspect the current page before retrying. A dispatched click does not prove a save succeeded.
+
+`scrolls` contains one record per completed scroll: `step` (1-based), `ref` (actual container), `scrollY`, `maxScrollY`, `atEnd`, `settled`. Up/down move by 75% of a viewport to keep overlapping rows. The bridge waits for a quiet interval after scrolling. If `settled:false`, verify the visible rows before moving on. `atEnd` describes the current scroll range, not whether more rows may load.
+
+### Images and nested scrollport screenshots
+
+Check `zen-bridge status` for `imageWait`, `extractProperties` and `screenshotMetadata`.
+
+- **Wait for a decoded `<img>`**: add `{"action":"wait","selector":"#imgPage","image":"decoded","timeoutMs":15000}` (also supported in `anyOf` and `scope`, without `changed` or `timeoutMs: 0`). The bridge verifies visibility, `complete`, `naturalWidth > 0`, and `decode()` without blocking parallel `anyOf` branches or pausing in background tabs. When flipping slides, pass `previousSrc` (from `extract` `currentSrc`) so an already-decoded old image cannot match before the resource changes; `previousSrc` checks exact `currentSrc` equality and proves the resource URL changed, not pixel identity.
+- **Inspect image and layout dimensions without page JavaScript**: in `extract` (`kind: "items"`), use `{ "selector": "#imgPage", "prop": "..." }` with one of `naturalWidth`, `naturalHeight`, `complete`, `currentSrc`, `rectWidth`, `rectHeight`. Values keep their JSON types (`0`, `false`, `""`); `<img>`-only properties return `null` on other elements, and `currentSrc` follows the existing 30 KB record budget (very large `data:` URIs will exceed it).
+- **Clipped element screenshots**: cropping an element inside a nested scrollport preserves your current scroll slice when the element is larger than its container, clips the capture rect to enclosing containers and document bounds, and returns `rect`, `elementRect`, `clipped`, `format`, `quality` (JPEG), and `scale`. Inspect `clipped` and `scale` before assuming a capture shows the full element at native resolution.
 
 ### Example Prompt
 

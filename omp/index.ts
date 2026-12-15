@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { actions, validateSteps } from "../firefox/steps.js";
+import { actions, extractProperties, validateSteps } from "../firefox/steps.js";
 import { FirefoxBridge, getSocketDir, ZEN_ADDON_INSTALL } from "./client.ts";
 import { checkAttributeSupport, checkTableResult, checkWaitSupport } from "./arguments.mjs";
 import { SnapshotHistory } from "./snapshot-diff.mjs";
@@ -27,7 +27,12 @@ interface PingResult {
   tabHandoff?: boolean;
   exactWait?: boolean;
   waitAnyOf?: boolean;
+  scopedWait?: boolean;
+  scrollMetrics?: boolean;
   extractAttributes?: boolean;
+  extractProperties?: boolean;
+  imageWait?: boolean;
+  screenshotMetadata?: boolean;
   userAgent?: string;
 }
 
@@ -47,12 +52,27 @@ export interface ActResult {
   steps: string[];
   matched?: string;
   error?: string;
-  tab: TabInfo;
+  failedStep?: number;
+  scrolls?: { step: number; ref: number; scrollY: number; maxScrollY: number; atEnd: boolean; settled: boolean }[];
+  tab?: TabInfo;
+  tabError?: string;
+}
+
+interface Rect {
+  x?: number;
+  y?: number;
+  width: number;
+  height: number;
 }
 
 interface Screenshot {
   dataUrl: string;
-  rect: { width: number; height: number } | null;
+  rect: Rect | null;
+  elementRect?: Rect;
+  clipped?: boolean;
+  format?: "png" | "jpeg";
+  quality?: number;
+  scale?: number;
 }
 
 const TOOL_NAMES = ["firefox_tabs", "firefox_navigate", "firefox_snapshot", "firefox_act", "firefox_eval", "firefox_screenshot", "firefox_download", "firefox_extract"];
@@ -609,9 +629,11 @@ export default function firefoxExtension(pi: ExtensionAPI) {
   const waitCondition = {
     selector: z.string().optional(),
     frameSelector: z.string().optional().describe("CSS selector of an iframe containing the target selector"),
-    text: z.string().optional().describe("wait: document text substring"),
+    text: z.string().optional().describe("wait: text substring in scope, otherwise in the document"),
     exactText: z.string().optional().describe("wait: exact visible element text (trimmed); requires selector"),
     exactValue: z.string().optional().describe("wait: exact element value, including empty string; requires selector"),
+    image: z.enum(["decoded"]).optional().describe('wait: visible HTML <img> is complete, naturalWidth > 0, and decoded; requires selector and timeoutMs > 0'),
+    previousSrc: z.string().min(1).optional().describe('wait: require img.currentSrc to differ from this exact string; requires image: "decoded"'),
     url: z.string().optional().describe("wait: URL substring"),
     gone: z.boolean().optional().describe("wait: until selector/text disappears"),
   };
@@ -622,8 +644,8 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     description:
       "Run one or more UI steps on a Firefox page in order (batch steps like fill→fill→click in one call). Target elements by snapshot `ref` or CSS `selector`. " +
       "Actions: click, dblclick, hover, focus, fill (replace text), type (append keystrokes), press (use value, not key: Enter, Tab, Escape, Control+a; defaults to focused element; synthetic Backspace does not natively edit contenteditable), " +
-      "select (<select>; value = option text/value), check, uncheck, submit (enclosing form), scroll (up|down|top|bottom|pixels; fixed pages and containers fall back to a visible nested list), " +
-      "wait (selector/text, gone:true, url, or a final anyOf of named alternatives). Check matched before deciding what to do next: matching an error is not success. " +
+      "select (<select>; value = option text/value), check, uncheck, submit (enclosing form), scroll (up|down|top|bottom|pixels; reuse the returned ref for the same list; atEnd is the current physical end), " +
+      "wait (selector/text, gone:true, url, or a final anyOf of named alternatives). For search, fill then wait with scope, changed:true and named results/empty markers. Check matched before continuing. " +
       "upload (files: local paths, relative to the working directory; target a file input, its label, or a container holding one — hidden inputs work, " +
       "e.g. selector 'input[type=file]'; no page JavaScript needed). Stops at the first failing step. " +
       "Events are synthetic (isTrusted=false). Confirm with the user before purchases, sends, posts, deletions, uploading private files, or other consequential submits.",
@@ -635,6 +657,9 @@ export default function firefoxExtension(pi: ExtensionAPI) {
             action: z.enum(actions),
             ref: z.number().int().optional(),
             ...waitCondition,
+            scope: z.string().optional().describe("wait: CSS region for text, selectors and all anyOf branches. Put frameSelector on the outer wait."),
+            changed: z.boolean().optional().describe("wait: require different nonblank rendered text in scope since the preceding fill/type in this batch"),
+            loadingSelector: z.string().optional().describe("wait: visible loading marker in scope; aria-busy=true also blocks matching"),
             value: z.string().optional(),
             anyOf: z.array(z.object({ name: z.string().min(1).max(64), ...waitCondition }).strict()).min(2).max(16).optional()
               .describe("Last wait only: 2-16 uniquely named conditions sharing timeoutMs. First match in array order wins. Do not mix with other conditions."),
@@ -665,18 +690,24 @@ export default function firefoxExtension(pi: ExtensionAPI) {
       const res = await rpc<ActResult>(b, "act", { tabId: id, steps }, signal, waitBudget);
       selection.setFromTool(id, revision);
       const lines = res.steps.map((s, i) => `${i + 1}. ${s}`);
-      if (res.error) lines.push(`✗ ${res.error}`);
+      const failedStep = res.error ? res.failedStep ?? res.steps.length + 1 : undefined;
+      if (res.error) lines.unshift(`failedStep: ${failedStep}. ${res.error}\nCheck the page before retrying. Completed steps:`);
+      if (res.tabError) lines.push(`Tab unavailable: ${res.tabError}`);
       let body = lines.join("\n");
-      if (params.snapshot) {
-        const snap = await rpc<Snapshot>(b, "snapshot", { tabId: id, maxChars: params.maxChars ?? 10_000 }, signal);
-        body += `\n\n${snapshotHeading(snap, id)}${snap.text}`;
-      } else {
+      if (params.snapshot && !res.tabError) {
+        try {
+          const snap = await rpc<Snapshot>(b, "snapshot", { tabId: id, maxChars: params.maxChars ?? 10_000 }, signal);
+          body += `\n\n${snapshotHeading(snap, id)}${snap.text}`;
+        } catch (e) {
+          if (signal?.aborted) throw e;
+          body += `\nSnapshot unavailable: ${e instanceof Error ? e.message : String(e)}`;
+        }
+      } else if (res.tab) {
         const cleanTitle = sanitizeText(res.tab.title || "");
         const cleanUrl = sanitizeText(res.tab.url || "");
         body += `\nnow: ${JSON.stringify(cleanTitle)} ${cleanUrl}`;
-        if (res.error) body += "\n(take a new snapshot if refs went stale)";
       }
-      return text(body, { tabId: id, error: res.error ?? null, matched: res.matched });
+      return text(body, { tabId: id, steps: res.steps, failedStep, error: res.error ?? null, matched: res.matched, scrolls: res.scrolls });
     },
   });
 
@@ -750,7 +781,7 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     label: "Firefox Extract",
     description:
       "Read structured data without page JavaScript. kind 'table' reports matchedTables and selects a zero-based tableIndex, preserving headers, empty cells, row groups and spans. " +
-      "kind 'items': fields maps names to CSS selectors for text (':scope' or '' for self) or {selector:'a',attr:'href'} for raw HTML attributes. Omit selector for an attribute on the item. Missing fields are null; URLs can be relative. " +
+      "kind 'items': fields maps names to CSS selectors for text (':scope' or '' for self), {selector:'a',attr:'href'} for raw HTML attributes, or {selector:'img',prop:'naturalWidth'} for read-only metrics (naturalWidth, naturalHeight, complete, currentSrc, rectWidth, rectHeight). Omit selector to target the item. Missing fields or inapplicable img metrics are null; URLs can be relative. " +
       "Follow nextOffset for more rows or items. A truncated row or item has clipped text or omitted cells.",
     parameters: z.object({
       tabId,
@@ -760,7 +791,8 @@ export default function firefoxExtension(pi: ExtensionAPI) {
       fields: z.record(z.string().min(1).max(32), z.union([
         z.string().max(1000),
         z.object({ selector: z.string().max(1000).optional(), attr: z.string().min(1) }).strict(),
-      ])).optional().describe("For items: up to 16 text selectors or attribute descriptors, e.g. {id:{attr:'data-id'},photo:{selector:'img',attr:'src'}}"),
+        z.object({ selector: z.string().max(1000).optional(), prop: z.enum(extractProperties) }).strict(),
+      ])).optional().describe("For items: up to 16 text selectors, attribute descriptors, or property descriptors, e.g. {id:{attr:'data-id'},nw:{selector:'img',prop:'naturalWidth'}}"),
       frameSelector: z.string().min(1).max(1000).optional().describe("CSS selector of a same-origin iframe to read within"),
       offset: z.number().int().min(0).optional().describe("Zero-based row or item offset"),
       limit: z.number().int().min(1).max(100).optional().describe("Rows or items per page (default 25)"),
@@ -795,7 +827,7 @@ export default function firefoxExtension(pi: ExtensionAPI) {
       ref: z.number().int().optional(),
       selector: z.string().optional(),
       frameSelector: z.string().optional().describe("CSS selector of an iframe containing the target selector"),
-      format: z.enum(["png", "jpeg"]).optional().describe("Default jpeg"),
+      format: z.enum(["png", "jpeg"]).optional().describe("Default png"),
     }).strict(),
     defaultInactive: true,
     approval: (args: unknown) => {
@@ -810,13 +842,33 @@ export default function firefoxExtension(pi: ExtensionAPI) {
       selection.setFromTool(id, revision);
       const comma = shot.dataUrl.indexOf(",");
       const mimeType = shot.dataUrl.slice(5, shot.dataUrl.indexOf(";"));
-      const size = shot.rect ? ` ${Math.round(shot.rect.width)}x${Math.round(shot.rect.height)}` : " viewport";
+      const actualFormat = shot.format ?? (mimeType === "image/png" ? "png" : "jpeg");
+      const size = shot.rect ? `, ${Math.round(shot.rect.width)}x${Math.round(shot.rect.height)} CSS px` : " viewport";
+      const notes: string[] = [];
+      if (shot.clipped && shot.elementRect) {
+        notes.push(`Clipped from ${Math.round(shot.elementRect.width)}x${Math.round(shot.elementRect.height)}`);
+      } else if (shot.clipped) {
+        notes.push("Clipped by enclosing container");
+      }
+      const encoding: string[] = [];
+      if (actualFormat !== format || (shot.scale !== undefined && shot.scale !== 1)) {
+        encoding.push(actualFormat === "jpeg" && shot.quality !== undefined ? `JPEG quality ${shot.quality}` : actualFormat.toUpperCase());
+        if (shot.scale !== undefined && shot.scale !== 1) encoding.push(`scale ${shot.scale}`);
+      }
+      if (encoding.length) notes.push(encoding.join(", "));
+      const summary = `Screenshot of tab ${id}${size}${notes.length ? `. ${notes.join(". ")}.` : ""}`;
+      const details: Record<string, unknown> = { tabId: id, format: actualFormat };
+      if (shot.rect !== undefined) details.rect = shot.rect;
+      if (shot.elementRect !== undefined) details.elementRect = shot.elementRect;
+      if (typeof shot.clipped === "boolean") details.clipped = shot.clipped;
+      if (actualFormat === "jpeg" && shot.quality !== undefined) details.quality = shot.quality;
+      if (shot.scale !== undefined) details.scale = shot.scale;
       return {
         content: [
-          { type: "text" as const, text: `Screenshot of tab ${id}${size}` },
+          { type: "text" as const, text: summary },
           { type: "image" as const, data: shot.dataUrl.slice(comma + 1), mimeType },
         ],
-        details: { tabId: id },
+        details,
       };
     },
   });

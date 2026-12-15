@@ -19,7 +19,7 @@ function profile(browserSession, tabs, content = () => "Page text") {
       this.events.onClose(this);
     },
     async call(method, params) {
-      if (method === "ping") return { browserSession, version: "test", tabHandoff: true };
+      if (method === "ping") return { browserSession, version: "test", tabHandoff: true, ...this.capabilities };
       if (method === "registerSession") {
         this.label = params.label;
         return {};
@@ -28,6 +28,9 @@ function profile(browserSession, tabs, content = () => "Page text") {
       if (method === "tabs" && params.action === "list") return tabs;
       if (method === "tabs" && params.action === "info") return tabs.find(t => t.id === params.tabId);
       if (method === "stageFile") return this.stage?.(params);
+      if (method === "act") return this.act(params);
+      if (method === "extract") return this.extract(params);
+      if (method === "screenshot") return this.screenshot(params);
       if (method === "snapshot") {
         const t = tabs.find(t => t.id === params.tabId);
         const body = content(t);
@@ -116,6 +119,22 @@ pluginTest("a colliding numeric ID is stale after automatic reconnect until redi
   assert.equal(body(await run("snapshot", { tabId: 7 })), "New profile");
 });
 
+pluginTest("a failed follow-up snapshot cannot erase a wait timeout and completed steps", async t => {
+  const current = profile("current", [tab(7, "Search")], () => { throw new Error("frame removed"); });
+  const { run } = await openPlugin(t, current);
+  await run("tabs");
+  current.act = () => ({ steps: ["click button", "fill input"], failedStep: 3, error: "wait timed out" });
+  const result = await run("act", { tabId: 7, snapshot: true, steps: [
+    { action: "click", selector: "#open" }, { action: "fill", selector: "#q", value: "search" },
+    { action: "wait", text: "done" },
+  ] });
+  assert.equal(result.details.failedStep, 3);
+  assert.deepEqual(result.details.steps, ["click button", "fill input"]);
+  assert.match(output(result), /failedStep: 3.*timed out/);
+  assert.match(output(result), /1\. click button\n2\. fill input/);
+  assert.match(output(result), /Snapshot unavailable.*frame removed/);
+});
+
 pluginTest("disconnecting during upload cannot stage the remaining files or act in another profile", async t => {
   const previous = profile("previous", [tab(7, "Old profile")]);
   const current = profile("current", [tab(7, "New profile")]);
@@ -193,4 +212,63 @@ pluginTest("a registered host with no bridge directs the user to the signed Zen 
   const guidance = await explainBridgeAbsence(false);
   assert.match(guidance, /signed "OMP Bridge for Zen \(lutersergei\)" XPI from https:\/\/github\.com\/lutersergei\/omp-browser-bridge\/releases/);
   assert.doesNotMatch(guidance, /AMO|about:debugging|store/i);
+});
+
+pluginTest("firefox_screenshot surfaces clipping and compression warnings and omits unknown fields on old add-ons", async t => {
+  const current = profile("current", [tab(7, "Scan Viewer")]);
+  const { run } = await openPlugin(t, current);
+  await run("tabs");
+
+  current.screenshot = () => ({
+    dataUrl: "data:image/jpeg;base64,AAAA",
+    rect: { x: 100, y: 120, width: 900.2, height: 600.4 },
+    elementRect: { x: 100, y: -1280, width: 900.2, height: 2400 },
+    clipped: true,
+    format: "jpeg",
+    quality: 70,
+    scale: 0.5,
+  });
+  const clipped = await run("screenshot", { tabId: 7, selector: "#imgPage" });
+  assert.equal(output(clipped), "Screenshot of tab 7, 900x600 CSS px. Clipped from 900x2400. JPEG quality 70, scale 0.5.");
+  assert.deepEqual(clipped.details, {
+    tabId: 7,
+    format: "jpeg",
+    rect: { x: 100, y: 120, width: 900.2, height: 600.4 },
+    elementRect: { x: 100, y: -1280, width: 900.2, height: 2400 },
+    clipped: true,
+    quality: 70,
+    scale: 0.5,
+  });
+
+  // Old add-on response: no clipped/scale/quality synthesized.
+  current.screenshot = () => ({ dataUrl: "data:image/png;base64,AAAA", rect: null });
+  const legacy = await run("screenshot", { tabId: 7 });
+  assert.equal(output(legacy), "Screenshot of tab 7 viewport");
+  assert.deepEqual(legacy.details, { tabId: 7, format: "png", rect: null });
+  assert.equal("clipped" in legacy.details, false);
+  assert.equal("scale" in legacy.details, false);
+});
+
+pluginTest("OMP tools reject image waits and property extraction before RPC on an old add-on", async t => {
+  const old = profile("old", [tab(7, "Viewer")]);
+  old.capabilities = { waitAnyOf: true, extractAttributes: true };
+  const { run } = await openPlugin(t, old);
+  await run("tabs");
+  old.calls.length = 0;
+
+  await assert.rejects(
+    run("act", {
+      tabId: 7,
+      steps: [
+        { action: "click", selector: "#next" },
+        { action: "wait", anyOf: [{ name: "err", selector: ".err" }, { name: "ok", selector: "#img", image: "decoded" }] },
+      ],
+    }),
+    /Update the Firefox add-on to wait for decoded images/,
+  );
+  await assert.rejects(
+    run("extract", { tabId: 7, kind: "items", selector: "#img", fields: { nw: { prop: "naturalWidth" } } }),
+    /Update the Firefox add-on to extract element properties/,
+  );
+  assert.deepEqual(old.calls, []);
 });

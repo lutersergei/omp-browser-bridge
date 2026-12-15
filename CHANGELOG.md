@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-15
+
+### Added
+- Scoped waits (`scope`, `changed`, `loadingSelector`) and per-step `scrolls` metrics (`ref`, `scrollY`, `maxScrollY`, `atEnd`, `settled`) with `failedStep` preserved on partial batch failures.
+- Decoded image waits (`image: "decoded"` and optional `previousSrc`) in `act` waits, `anyOf`, and `scope`, using non-blocking `HTMLImageElement.decode()` polling compatible with background tabs.
+- Read-only element and image metrics in `extract` (`kind: "items"`) via `{ selector?, prop }`: `naturalWidth`, `naturalHeight`, `complete`, `currentSrc`, `rectWidth`, `rectHeight`.
+- Transparent screenshot metadata (`rect`, `elementRect`, `clipped`, `format`, `quality`, `scale`) in both `zen-bridge` CLI and `firefox_screenshot`, with clipping/compression warnings surfaced in OMP text output.
+- Capability flags in `ping` / `zen-bridge status`: `scopedWait`, `scrollMetrics`, `imageWait`, `extractProperties`, `screenshotMetadata`.
+
+### Fixed
+- Element screenshots now clip to enclosing scrollports, iframe viewports, and document bounds (without breaking below-the-fold captures), preserve the active scroll slice of oversized elements instead of resetting to top-left, avoid scrolling `overflow: clip`, and reject empty intersections cleanly.
+- Use strict object schemas supported by OMP (`pi.zod.object(...).strict()`), check `anyOf` branches and `extract` properties against add-on capabilities before running actions, and fix inaccurate screenshot format/limit notes.
+
 ## [0.3.4] - 2026-12-13
 
 ### Fixed

@@ -296,3 +296,103 @@ test("wide rows and text are bounded without losing the next page", async () => 
   assert.equal(next.v.nextOffset, null);
   assert.match((await p.extract({ ...request, limit: 101 })).e, /limit must be an integer/);
 });
+
+test("item property extraction reads typed image and layout metrics safely and rejects unknown properties", async () => {
+  const { extractProperties } = await import("../firefox/steps.js");
+  const loadedImg = {
+    localName: "img",
+    namespaceURI: "http://www.w3.org/1999/xhtml",
+    naturalWidth: 4000,
+    naturalHeight: 6000,
+    complete: true,
+    currentSrc: `https://archive.test/scan.jpg?sig=${"a".repeat(300)}`,
+    getBoundingClientRect: () => ({ width: 1200.5, height: 1800.25 }),
+  };
+  const pendingImg = {
+    localName: "img",
+    naturalWidth: 0,
+    naturalHeight: 0,
+    complete: false,
+    currentSrc: "",
+    getBoundingClientRect: () => ({ width: 0, height: 0 }),
+  };
+  const svgNode = {
+    localName: "svg",
+    namespaceURI: "http://www.w3.org/2000/svg",
+    naturalWidth: 999,
+    complete: true,
+    currentSrc: "https://evil.test/x",
+    getBoundingClientRect: () => ({ width: 24, height: 24 }),
+  };
+  const card = (img, icon) => ({
+    localName: "div",
+    getBoundingClientRect: () => ({ width: 800, height: 600 }),
+    querySelector: css => ({ img, svg: icon })[css] ?? null,
+  });
+  const p = page({
+    querySelectorAll: () => [card(loadedImg, svgNode), card(pendingImg, null)],
+    createElement: () => element("div"),
+  });
+  p.load();
+
+  const request = {
+    kind: "items",
+    selector: ".viewer",
+    maxTextChars: 10,
+    fields: {
+      nw: { selector: "img", prop: "naturalWidth" },
+      nh: { selector: "img", prop: "naturalHeight" },
+      done: { selector: "img", prop: "complete" },
+      src: { selector: "img", prop: "currentSrc" },
+      rw: { selector: "img", prop: "rectWidth" },
+      rh: { selector: "img", prop: "rectHeight" },
+      boxW: { prop: "rectWidth" },
+      svgNw: { selector: "svg", prop: "naturalWidth" },
+      svgComplete: { selector: "svg", prop: "complete" },
+      svgW: { selector: "svg", prop: "rectWidth" },
+      missing: { selector: "video", prop: "rectWidth" },
+    },
+  };
+  const result = await p.extract(request);
+  assert.equal(result.ok, true, result.e);
+  assert.deepEqual(result.v.items, [
+    {
+      index: 0,
+      truncated: false,
+      fields: {
+        nw: 4000, nh: 6000, done: true, src: loadedImg.currentSrc,
+        rw: 1200.5, rh: 1800.25, boxW: 800,
+        svgNw: null, svgComplete: null, svgW: 24, missing: null,
+      },
+    },
+    {
+      index: 1,
+      truncated: false,
+      fields: {
+        nw: 0, nh: 0, done: false, src: "",
+        rw: 0, rh: 0, boxW: 800,
+        svgNw: null, svgComplete: null, svgW: null, missing: null,
+      },
+    },
+  ]);
+
+  // Verify steps.js allowlist stays in sync with extract.js.
+  for (const prop of extractProperties) {
+    assert.equal((await p.extract({ kind: "items", selector: ".viewer", fields: { v: { selector: "img", prop } } })).ok, true);
+  }
+  for (const bad of [
+    { v: { selector: "img", prop: "outerHTML" } },
+    { v: { selector: "img", prop: "constructor" } },
+    { v: { selector: "img", attr: "src", prop: "currentSrc" } },
+    { v: { selector: "img" } },
+    { v: { selector: "img", prop: "complete", extra: 1 } },
+  ]) {
+    assert.equal((await p.extract({ kind: "items", selector: ".viewer", fields: bad })).ok, false);
+  }
+
+  // Oversized data: URI currentSrc respects PAGE_CHARS instead of silently clipping.
+  const hugeImg = { localName: "img", currentSrc: `data:image/jpeg;base64,${"A".repeat(31_000)}` };
+  const hugePage = page({ querySelectorAll: () => [hugeImg], createElement: () => element("div") });
+  hugePage.load();
+  assert.match((await hugePage.extract({ kind: "items", selector: "img", fields: { src: { prop: "currentSrc" } } })).e, /Record 0 exceeds/);
+});

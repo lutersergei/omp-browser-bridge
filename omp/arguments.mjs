@@ -1,4 +1,4 @@
-import { checkKeys, target, validateSteps, validateTimeout } from "../firefox/steps.js";
+import { checkKeys, extractProperties, target, validateSteps, validateTimeout } from "../firefox/steps.js";
 
 const snapshot = ["selector", "frameSelector", "mode", "scope", "offset", "maxChars"];
 const extract = ["kind", "selector", "frameSelector", "offset", "limit", "maxTextChars"];
@@ -11,16 +11,31 @@ const fields = {
   eval: ["code", "args", "frameSelector", "timeoutMs"],
 };
 
+function waitConditions(step) {
+  return Array.isArray(step.anyOf) ? [step, ...step.anyOf] : [step];
+}
+
 export function checkWaitSupport(info, steps) {
+  if (!info?.scopedWait && steps.some(s => s.scope !== undefined)) {
+    throw new Error("Update the Firefox add-on to use scoped waits before running this batch");
+  }
   if (!info?.waitAnyOf && steps.some(s => s.anyOf !== undefined)) throw new Error("Update the Firefox add-on to use wait.anyOf");
-  if (!info?.exactWait && steps.some(s => s.exactText !== undefined || s.exactValue !== undefined)) {
+  if (!info?.exactWait && steps.some(s => waitConditions(s).some(c => c.exactText !== undefined || c.exactValue !== undefined))) {
     throw new Error("Update the Firefox add-on to use exact waits");
+  }
+  if (!info?.imageWait && steps.some(s => waitConditions(s).some(c => c.image !== undefined || c.previousSrc !== undefined))) {
+    throw new Error("Update the Firefox add-on to wait for decoded images");
   }
 }
 
 export function checkAttributeSupport(info, fields) {
-  if (!info?.extractAttributes && fields && Object.values(fields).some(field => typeof field !== "string")) {
+  if (!fields || typeof fields !== "object") return;
+  const descriptors = Object.values(fields).filter(field => field && typeof field === "object");
+  if (!info?.extractAttributes && descriptors.some(field => field.attr !== undefined)) {
     throw new Error("Update the Firefox add-on to extract attributes");
+  }
+  if (!info?.extractProperties && descriptors.some(field => field.prop !== undefined)) {
+    throw new Error("Update the Firefox add-on to extract element properties");
   }
 }
 
@@ -33,8 +48,14 @@ export function validateOptions(command, options) {
       for (const [key, spec] of Object.entries(options.fields)) {
         if (typeof spec === "string") continue;
         const path = `extract.fields.${key}`;
-        checkKeys(spec, ["selector", "attr"], path);
-        if (typeof spec.attr !== "string" || !spec.attr) throw new Error(`${path}: attr is required`);
+        checkKeys(spec, ["selector", "attr", "prop"], path);
+        const hasAttr = spec.attr !== undefined;
+        const hasProp = spec.prop !== undefined;
+        if (hasAttr === hasProp) throw new Error(`${path}: provide either attr or prop`);
+        if (hasAttr && (typeof spec.attr !== "string" || !spec.attr)) throw new Error(`${path}: attr is required`);
+        if (hasProp && (typeof spec.prop !== "string" || !extractProperties.includes(spec.prop))) {
+          throw new Error(`${path}: unknown prop ${JSON.stringify(spec.prop)}, expected: ${extractProperties.join(", ")}`);
+        }
       }
     }
     if (table && options.tableIndex !== undefined && (!Number.isSafeInteger(options.tableIndex) || options.tableIndex < 0)) {

@@ -1,12 +1,16 @@
 // The add-on accepts native clients directly. Keep its preflight identical to OMP and the CLI.
 export const target = ["ref", "selector", "frameSelector"];
 const input = [...target, "value"];
-const condition = ["selector", "frameSelector", "text", "exactText", "exactValue", "url", "gone"];
+const condition = ["selector", "frameSelector", "text", "exactText", "exactValue", "url", "gone", "image", "previousSrc"];
+export const extractProperties = /** @type {[string, ...string[]]} */ ([
+  "naturalWidth", "naturalHeight", "complete", "currentSrc", "rectWidth", "rectHeight",
+]);
+const waitOptions = ["action", "timeoutMs", "anyOf", "scope", "changed", "loadingSelector", "frameSelector"];
 const stepFields = {
   click: target, dblclick: target, hover: target, focus: target,
   fill: input, type: input, press: input, select: input,
   check: target, uncheck: target, submit: target, scroll: input,
-  wait: [...condition, "timeoutMs", "anyOf"],
+  wait: [...condition, "timeoutMs", "anyOf", "scope", "changed", "loadingSelector"],
   upload: [...target, "files"],
 };
 export const actions = /** @type {[string, ...string[]]} */ (Object.keys(stepFields));
@@ -40,7 +44,7 @@ function validateSelectors(step, path, probe) {
   }
 }
 
-function validateCondition(c, path, probe) {
+function validateCondition(c, path, probe, scoped) {
   validateSelectors(c, path, probe);
   for (const key of condition) {
     if (c[key] !== undefined && typeof c[key] !== (key === "gone" ? "boolean" : "string")) {
@@ -48,9 +52,22 @@ function validateCondition(c, path, probe) {
     }
   }
   if (!c.selector && !c.text && !c.url) throw new Error(`${path}: wait needs selector, text, or url`);
+  if (scoped && !c.selector && !c.text) throw new Error(`${path}: scoped wait needs selector or text`);
   if (c.exactText !== undefined || c.exactValue !== undefined) {
     if (!c.selector || c.text !== undefined || c.gone || (c.exactText !== undefined && c.exactValue !== undefined)) {
       throw new Error(`${path}: exact waits require selector and either exactText or exactValue, without text or gone:true`);
+    }
+  }
+  if (c.image !== undefined && c.image !== "decoded") {
+    throw new Error(`${path}: image must be "decoded"`);
+  }
+  if (c.previousSrc !== undefined) {
+    if (!nonempty(c.previousSrc)) throw new Error(`${path}: previousSrc must be a non-empty string`);
+    if (c.image === undefined) throw new Error(`${path}: previousSrc requires image: "decoded"`);
+  }
+  if (c.image !== undefined) {
+    if (!c.selector || c.gone || c.text !== undefined || c.exactText !== undefined || c.exactValue !== undefined) {
+      throw new Error(`${path}: image waits require selector without text, exactText, exactValue, or gone:true`);
     }
   }
 }
@@ -93,17 +110,36 @@ export function validateSteps(steps, timeoutMs = 15_000, probe = undefined) {
       validateAction(step, path, probe);
       continue;
     }
+    if (step.scope !== undefined) {
+      for (const key of ["scope", "loadingSelector"]) {
+        if (step[key] === undefined) continue;
+        if (!nonempty(step[key])) throw new Error(`${path}: invalid ${key}`);
+        probe?.querySelector(step[key]);
+      }
+      if (step.changed !== undefined && typeof step.changed !== "boolean") throw new Error(`${path}: changed must be boolean`);
+      if (step.changed && !["fill", "type"].includes(steps[i - 1]?.action)) {
+        throw new Error(`${path}: changed requires an immediately preceding fill or type in the same batch`);
+      }
+    } else if (step.changed !== undefined || step.loadingSelector !== undefined) {
+      throw new Error(`${path}: changed and loadingSelector require scope`);
+    }
     if (step.anyOf === undefined) {
-      validateCondition(step, path, probe);
+      validateCondition(step, path, probe, step.scope);
+      if (step.image !== undefined) {
+        if (step.changed) throw new Error(`${path}: changed cannot be used with image waits`);
+        if (step.timeoutMs === 0) throw new Error(`${path}: image: "decoded" requires timeoutMs > 0`);
+      }
       continue;
     }
     // A matched error or confirmation must not trigger the next unconditional click.
     if (i !== steps.length - 1) throw new Error(`${path}: wait with anyOf must be the last step`);
-    checkKeys(step, ["action", "timeoutMs", "anyOf"], path);
+    checkKeys(step, step.scope ? waitOptions : ["action", "timeoutMs", "anyOf"], path);
+    if (step.scope && step.frameSelector !== undefined) validateSelectors(step, path, probe);
     if (!Array.isArray(step.anyOf) || step.anyOf.length < 2 || step.anyOf.length > 16) {
       throw new Error(`${path}: anyOf needs 2 to 16 named conditions`);
     }
     const names = new Set();
+    let hasImage = false;
     for (const [j, entry] of step.anyOf.entries()) {
       const label = `${path}.anyOf[${j}]`;
       checkKeys(entry, ["name", ...condition], label);
@@ -111,7 +147,13 @@ export function validateSteps(steps, timeoutMs = 15_000, probe = undefined) {
         throw new Error(`${label}: provide a unique name (1 to 64 characters)`);
       }
       names.add(entry.name);
-      validateCondition(entry, label, probe);
+      if (step.scope && entry.frameSelector !== undefined) throw new Error(`${label}: set frameSelector on the scoped wait`);
+      validateCondition(entry, label, probe, step.scope);
+      if (entry.image !== undefined) hasImage = true;
+    }
+    if (hasImage) {
+      if (step.changed) throw new Error(`${path}: changed cannot be used with image waits`);
+      if (step.timeoutMs === 0) throw new Error(`${path}: image: "decoded" requires timeoutMs > 0`);
     }
   }
   validateTimeout(budget, "Combined act timeout");

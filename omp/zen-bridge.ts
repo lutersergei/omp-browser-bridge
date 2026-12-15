@@ -14,11 +14,15 @@ const extractHelp = `zen-bridge extract HANDLE JSON | -
     tableIndex is zero-based (default 0); matchedTables counts matching HTML tables
     in DOM order, including tables in separate wrappers. total counts rows in
     the selected table. Keep tableIndex unchanged when paging through its rows.
-  {"kind":"items","selector":".card","fields":{"title":"h2","id":{"attr":"data-id"},"url":{"selector":"a","attr":"href"},"image":{"selector":"img","attr":"src"}}}
+  {"kind":"items","selector":".card","fields":{"title":"h2","id":{"attr":"data-id"},"url":{"selector":"a","attr":"href"},"nw":{"selector":"img","prop":"naturalWidth"}}}
     fields: 1-16 names. A CSS string reads text; ":scope" or "" reads the item.
     {attr,selector?} reads a raw HTML attribute on the first matching child or,
     without selector, on the item. Relative URLs stay relative. Missing: null;
     present but empty: "". Attributes are never clipped; narrow oversized records.
+    {prop,selector?} (status.extractProperties) reads one of: naturalWidth,
+    naturalHeight, complete, currentSrc, rectWidth, rectHeight (typed JSON;
+    img-only metrics return null on other elements; currentSrc follows the page
+    budget and is not clipped). Do not combine attr and prop in one field.
   Both: selector (CSS), optional frameSelector (same-origin iframe), offset
   (zero-based row/item, default 0), limit (1-100, default 25), maxTextChars
   (1-256 per cell/text field, default 160). Check truncated and follow nextOffset.`;
@@ -33,19 +37,35 @@ const actHelp = `zen-bridge act HANDLE JSON | -
     Defaults to the focused element. Synthetic key events do not perform native
     contenteditable edits: Backspace can succeed without deleting in ProseMirror or TipTap.
   scroll: value "up", "down", "top", "bottom" or pixels (default target: page).
-    Fixed pages/containers try a visible list inside. "nested [N]" identifies
-    that list for later ref:N steps; scrollY is the actual target's offset.
+    Fixed layouts try a visible nested list. Reuse scrolls[].ref for the next
+    step. Each entry has step, scrollY, maxScrollY, atEnd and settled. Up/down
+    overlap by 25%. atEnd is the current extent, not proof the server is done.
+    If settled is false, check the rows again before advancing.
   upload: files is a list of local paths, up to 50 MB per step.
-  wait: selector (visible), text (document substring, not scoped to selector),
+  wait: selector (visible), text (document substring unless scope is set),
     url (substring), gone:true (wait for absence), frameSelector, timeoutMs
     (default 10000). For exact matches use selector and either exactText
     (trimmed visible text) or exactValue (including ""); omit text and gone.
+    For images (status.imageWait): selector + image:"decoded" (requires
+    timeoutMs > 0; checks visible HTML <img>, complete, naturalWidth > 0, and
+    decode()). Optional non-empty previousSrc requires exact img.currentSrc to
+    change before decoding; proves the chosen resource URL changed, not pixel
+    identity. Works inside anyOf and scope (without changed).
   Final step only: {"action":"wait","timeoutMs":5000,"anyOf":[{"name":"error","selector":"[role=alert]"},{"name":"confirm","selector":"[role=dialog]"},{"name":"saved","selector":"#status","exactText":"Saved"}]}
     2-16 unique names; each condition uses the same wait fields. One shared
-    timeoutMs outside anyOf, no other outer conditions. First matching entry
-    in array order wins. Read result.matched before deciding what to do next.
+    timeoutMs outside anyOf. First matching entry in array order wins.
+    Read result.matched before deciding what to do next.
+  Scoped search (requires status.scopedWait):
+  {"steps":[{"action":"fill","selector":"#search","value":"Bach"},{"action":"wait","scope":"#results","changed":true,"loadingSelector":".spinner","anyOf":[{"name":"empty","selector":".no-results"},{"name":"found","selector":".row","text":"Bach"}]}]}
+    scope is a CSS region. All selectors and text stay inside it. Put scope,
+    frameSelector and loadingSelector on the outer wait. Visible loading markers
+    and aria-busy=true suppress matches. changed:true compares nonblank visible
+    text with the region just before the preceding fill/type in this batch.
+    Identical results time out. Use an explicit empty marker, never a blank list.
   Root options: diff (snapshot options for before/after comparison), timeoutMs
   (navigation wait per action, default 15000). Stops on error; do not retry blindly.
+  Step failure: exit 1, JSON on stderr with error, steps already completed and
+  failedStep (1-based). A click is not proof of a save. Verify before retrying.
   wait timeoutMs:0 checks once. If only the final snapshot fails, act returns
   steps, matched (if applicable), diff:null and diffError. Do not repeat the action.`;
 
@@ -62,18 +82,18 @@ object or '-' for stdin. Output is JSON. Failed actions exit nonzero; do not ret
              scope: "page" (default) | "viewport" (visible area only)
              Use selector in page mode to read full contenteditable blocks.
   extract    {"kind":"table","selector":"table","tableIndex":0}  (returns matchedTables)
-             {"kind":"items","selector":".card","fields":{"text":":scope","url":{"selector":"a","attr":"href"}}}
+             {"kind":"items","selector":".card","fields":{"text":":scope","url":{"selector":"a","attr":"href"},"w":{"selector":"img","prop":"naturalWidth"}}}
   act        {"steps":[{"action":"click","ref":3},{"action":"wait","selector":"[role=status]","exactText":"Saved"}],"diff":{"selector":"main"}}
              Actions: ${actions.join(", ")}.
              ref or selector (+frameSelector); fill/type/select/scroll use value; upload uses files.
              press: {"action":"press","value":"Backspace"} (not "key"); synthetic, no native contenteditable edits.
-             wait: selector, frameSelector, text, url, gone, exactText, exactValue, timeoutMs
+             wait: selector, frameSelector, text, url, gone, exactText, exactValue, image:"decoded" (+previousSrc), timeoutMs
              Final wait: anyOf with named conditions returns matched. See act --help.
   download   {"selector":"a[download]"}  (expectedUrl for buttons)
   screenshot HANDLE                          current viewport; JSON optional (same as '{}')
-  screenshot HANDLE '{"selector":"main"}'    capture the element in document coordinates
+  screenshot HANDLE '{"selector":"main"}'    capture the element in document coordinates (clipped to nested scrollports)
   screenshot HANDLE '{"fullPage":true}'      whole page, up to 16384 CSS px high
-             Returns the temporary image path as {"path":"..."}.
+             Returns {"path":"...","rect":...,"format":...,"scale":...} (+elementRect, clipped for elements; quality for JPEG).
   navigate   {"url":"https://example.org/"}  (or action: back, forward, reload)
   eval       {"code":"return document.title"}  (requires browser opt-in)
 receive waits up to 120 seconds for Send current tab. To compare a region before
@@ -81,7 +101,20 @@ and after an action, include diff:{} or diff:{selector:...} in act.
 Details: zen-bridge act --help | zen-bridge extract --help`;
 
 type Tab = { id: number; title: string; url: string; loaded?: boolean; active: boolean; discarded: boolean };
-type Info = { version: string; browserSession: string; paused: boolean; tabHandoff: boolean; exactWait: boolean; waitAnyOf?: boolean; extractAttributes?: boolean };
+type Info = {
+  version: string;
+  browserSession: string;
+  paused: boolean;
+  tabHandoff: boolean;
+  exactWait: boolean;
+  waitAnyOf?: boolean;
+  scopedWait?: boolean;
+  scrollMetrics?: boolean;
+  extractAttributes?: boolean;
+  extractProperties?: boolean;
+  imageWait?: boolean;
+  screenshotMetadata?: boolean;
+};
 type Params = Record<string, unknown>;
 type Step = { action: string; files?: string[]; timeoutMs?: number };
 
@@ -137,7 +170,9 @@ async function execute(bridge: FirefoxBridge, cmd: string, arg: string, p: Param
   const info = await bridge.call<Info>("ping", {});
   if (cmd === "status") return {
     version: info.version, paused: info.paused, handoff: info.tabHandoff, exactWait: info.exactWait,
-    waitAnyOf: !!info.waitAnyOf, extractAttributes: !!info.extractAttributes,
+    waitAnyOf: !!info.waitAnyOf, scopedWait: !!info.scopedWait, scrollMetrics: !!info.scrollMetrics,
+    extractAttributes: !!info.extractAttributes, extractProperties: !!info.extractProperties,
+    imageWait: !!info.imageWait, screenshotMetadata: !!info.screenshotMetadata,
   };
   if (cmd === "open") return describe(info, await bridge.call<Tab>("tabs", { action: "open", url: webUrl(arg) }));
   if (cmd === "find") {
@@ -167,16 +202,38 @@ async function execute(bridge: FirefoxBridge, cmd: string, arg: string, p: Param
       if (step.action === "upload") step.files = await stageFiles(step.files, process.cwd(), chunk => bridge.call("stageFile", chunk));
     }
     const result = await bridge.call<ActResult>("act", { tabId, steps, timeoutMs: p.timeoutMs }, { timeoutMs: actBudget });
-    if (result.error) throw new Error(result.error);
+    if (result.error) {
+      // Older add-ons return the completed prefix without a separate step number.
+      result.failedStep ??= result.steps.length + 1;
+      return result;
+    }
     if (!p.diff) return result;
     try { return { ...result, diff: await observe(true) }; }
     catch (e) { return { ...result, diff: null, diffError: e instanceof Error ? e.message : String(e) }; }
   }
   if (cmd === "screenshot") {
-    const { dataUrl } = await bridge.call<{ dataUrl: string }>(cmd, { ...p, tabId });
-    const file = join(await mkdtemp(join(tmpdir(), "zen-shot-")), dataUrl.startsWith("data:image/png;") ? "page.png" : "page.jpg");
-    await writeFile(file, dataUrl.slice(dataUrl.indexOf(",") + 1), { encoding: "base64", mode: 0o600 });
-    return { path: file };
+    type ShotRect = { x?: number; y?: number; width: number; height: number };
+    type Shot = {
+      dataUrl: string;
+      rect?: ShotRect | null;
+      elementRect?: ShotRect;
+      clipped?: boolean;
+      format?: "png" | "jpeg";
+      quality?: number;
+      scale?: number;
+    };
+    const shot = await bridge.call<Shot>(cmd, { ...p, tabId });
+    const format = shot.format ?? (shot.dataUrl.startsWith("data:image/png;") ? "png" : "jpeg");
+    const file = join(await mkdtemp(join(tmpdir(), "zen-shot-")), format === "png" ? "page.png" : "page.jpg");
+    await writeFile(file, shot.dataUrl.slice(shot.dataUrl.indexOf(",") + 1), { encoding: "base64", mode: 0o600 });
+    const out: Record<string, unknown> = { path: file };
+    if (shot.rect !== undefined) out.rect = shot.rect;
+    if (shot.elementRect !== undefined) out.elementRect = shot.elementRect;
+    if (typeof shot.clipped === "boolean") out.clipped = shot.clipped;
+    out.format = format;
+    if (format === "jpeg" && shot.quality !== undefined) out.quality = shot.quality;
+    if (shot.scale !== undefined) out.scale = shot.scale;
+    return out;
   }
   if (cmd === "extract") checkAttributeSupport(info, p.fields);
   if (cmd === "navigate" && p.url !== undefined) p.url = webUrl(String(p.url));
@@ -198,8 +255,13 @@ async function main() {
   const { p, actBudget } = ["status", "find", "open", "activate", "close"].includes(cmd)
     ? { p: {}, actBudget: undefined } : await parameters(cmd, raw);
   const bridge = await FirefoxBridge.connect();
-  try { console.log(JSON.stringify(await execute(bridge, cmd, arg, p, actBudget))); }
-  finally { bridge.close(); }
+  try {
+    const result = await execute(bridge, cmd, arg, p, actBudget);
+    if (cmd === "act" && (result as ActResult).error) {
+      console.error(JSON.stringify(result));
+      process.exitCode = 1;
+    } else console.log(JSON.stringify(result));
+  } finally { bridge.close(); }
 }
 
 main().catch(e => {
