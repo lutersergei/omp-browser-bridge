@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.7] - 2026-12-15
+
+### Added
+- Text filtering (`text` / `exactText`) for non-wait selector-targeted actions in `act`, matching a unique visible element across shadow roots and visible same-origin frames with bounded ambiguity previews (`status.actionText` capability flag and preflight validation).
+- Support for appearing and disappearing `act.diff` regions in `zen-bridge` CLI (`allowMissing` internal snapshot option with exact legacy fallback for unframed requests), returning `New snapshot baseline:` when a region appears and explicit absence messages when it disappears or stays absent.
+
+### Fixed
+- SVG and non-HTML click activation: fall back to a synthetic `PointerEvent("click")` (distinguishing mouse `detail: 1|2` vs keyboard `detail: 0, pointerId: -1, pointerType: ""`) when `typeof el.click !== "function"`, guard `Space` activation with `alive(el)`, and handle SVG `<a>` `SVGAnimatedString` `href` safely in `describe()`.
+- Separate explicit content-script errors (`ContentOperationError`) from messaging/navigation transport errors in `firefox/background.js`, preventing errors whose selector or text contains `"navigat"` from being misclassified as page unload and continuing an `act` batch.
+- Fix `snapshot()` with `frameSelector` so an inaccessible or missing `frame.contentDocument` throws explicitly instead of silently falling back to the top-level document, validate `act.diff.selector` / `act.diff.frameSelector` as nonblank strings, and restrict `waitConditions()` capability checks in `omp/arguments.mjs` to `wait` steps.
+
 ## [0.3.6] - 2026-12-15
 
 ### Added

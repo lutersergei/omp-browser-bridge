@@ -139,3 +139,51 @@ test("a request for a specific table cannot silently return the first table on a
   assert.throws(() => checkTableResult(request, { rows: [] }), /Update the Firefox add-on/);
   assert.throws(() => checkTableResult(request, { tableIndex: 0, rows: [] }), /could not be verified/);
 });
+
+test("action text filters and act.diff selectors validate arguments and capabilities cleanly", () => {
+  validateOptions("act", {
+    steps: [
+      { action: "click", selector: ".autocomplete-item", text: "Ферганская" },
+      { action: "dblclick", selector: ".row", exactText: "Иван Иванов" },
+      { action: "fill", selector: "label", text: "Город", value: "Учкуприк" },
+      { action: "upload", selector: "label", exactText: "Загрузить", files: ["/tmp/a.jpg"] },
+    ],
+    diff: { selector: ".tree-popup" },
+  });
+  validateOptions("act", { steps: [{ action: "click", selector: "button" }], diff: {} });
+  validateOptions("act", { steps: [{ action: "click", selector: "button" }], diff: true });
+  // wait.exactText: "" remains valid while non-wait empty filters are rejected.
+  validateOptions("act", { steps: [{ action: "wait", selector: "#status", exactText: "" }] });
+
+  for (const [steps, expected] of [
+    [[{ action: "click", selector: ".item", text: "" }], /text must be a non-empty string/],
+    [[{ action: "click", selector: ".item", text: "   " }], /text must be a non-empty string/],
+    [[{ action: "click", selector: ".item", exactText: "" }], /exactText must be a non-empty string/],
+    [[{ action: "click", selector: ".item", text: "a", exactText: "a" }], /use either text or exactText/],
+    [[{ action: "click", ref: 3, text: "a" }], /text and exactText require selector/],
+    [[{ action: "click", ref: 3, selector: ".item", text: "a" }], /use either ref or selector/],
+    [[{ action: "press", value: "Enter", text: "OK" }], /text and exactText require selector/],
+    [[{ action: "scroll", value: "down", exactText: "List" }], /text and exactText require selector/],
+  ]) assert.throws(() => validateOptions("act", { steps }), expected);
+
+  // Standalone operations must reject action text filters.
+  for (const command of ["download", "save-image", "screenshot"]) {
+    assert.throws(() => validateOptions(command, { selector: "#x", text: "foo" }), /unknown field "text"/);
+    assert.throws(() => validateOptions(command, { selector: "#x", exactText: "foo" }), /unknown field "exactText"/);
+  }
+
+  // act.diff rejects empty or non-string selector/frameSelector.
+  for (const [diff, expected] of [
+    [{ selector: "" }, /act\.diff: invalid selector/],
+    [{ selector: "   " }, /act\.diff: invalid selector/],
+    [{ selector: false }, /act\.diff: invalid selector/],
+    [{ frameSelector: "" }, /act\.diff: invalid frameSelector/],
+    [{ frameSelector: 123 }, /act\.diff: invalid frameSelector/],
+  ]) assert.throws(() => validateOptions("act", { steps: [{ action: "click", selector: "button" }], diff }), expected);
+
+  // Capability checks: actionText is required for non-wait text/exactText, and exactWait must NOT trigger on click.exactText.
+  assert.throws(() => checkActSupport({}, [{ action: "click", selector: ".item", text: "Ферганская" }]), /Update.*target actions by text/);
+  assert.throws(() => checkActSupport({ exactWait: true }, [{ action: "click", selector: ".item", exactText: "Ферганская" }]), /Update.*target actions by text/);
+  assert.doesNotThrow(() => checkActSupport({ actionText: true }, [{ action: "click", selector: ".item", exactText: "Ферганская" }]));
+  assert.throws(() => checkActSupport({ actionText: true }, [{ action: "wait", selector: "#status", exactText: "OK" }]), /Update.*exact waits/);
+});

@@ -1,17 +1,18 @@
 // The add-on accepts native clients directly. Keep its preflight identical to OMP and the CLI.
 export const target = ["ref", "selector", "frameSelector"];
-const input = [...target, "value"];
+const actionTarget = [...target, "text", "exactText"];
+const input = [...actionTarget, "value"];
 const condition = ["selector", "frameSelector", "text", "exactText", "exactValue", "url", "gone", "image", "previousSrc"];
 export const extractProperties = /** @type {[string, ...string[]]} */ ([
   "naturalWidth", "naturalHeight", "complete", "currentSrc", "rectWidth", "rectHeight",
 ]);
 const waitOptions = ["action", "timeoutMs", "anyOf", "scope", "changed", "loadingSelector", "frameSelector"];
 const stepFields = {
-  click: target, dblclick: target, hover: target, focus: target, blur: target,
+  click: actionTarget, dblclick: actionTarget, hover: actionTarget, focus: actionTarget, blur: actionTarget,
   fill: input, type: input, press: input, select: input,
-  check: target, uncheck: target, submit: target, scroll: input,
+  check: actionTarget, uncheck: actionTarget, submit: actionTarget, scroll: input,
   wait: [...condition, "timeoutMs", "anyOf", "scope", "changed", "loadingSelector"],
-  upload: [...target, "files"],
+  upload: [...actionTarget, "files"],
 };
 export const actions = /** @type {[string, ...string[]]} */ (Object.keys(stepFields));
 
@@ -73,10 +74,16 @@ function validateCondition(c, path, probe, scoped) {
 }
 
 function validateAction(step, path, probe) {
-  const { action, ref, selector, value, files } = step;
+  const { action, ref, selector, value, files, text, exactText } = step;
   validateSelectors(step, path, probe);
   if (ref !== undefined && (!Number.isSafeInteger(ref) || ref < 1)) throw new Error(`${path}: invalid ref`);
   if (ref !== undefined && selector) throw new Error(`${path}: use either ref or selector`);
+  if (text !== undefined && !nonempty(text)) throw new Error(`${path}: text must be a non-empty string`);
+  if (exactText !== undefined && !nonempty(exactText)) throw new Error(`${path}: exactText must be a non-empty string`);
+  if (text !== undefined && exactText !== undefined) throw new Error(`${path}: use either text or exactText`);
+  if ((text !== undefined || exactText !== undefined) && !selector) {
+    throw new Error(`${path}: text and exactText require selector`);
+  }
   if (ref === undefined && !selector && (step.frameSelector || (action !== "press" && action !== "scroll"))) {
     throw new Error(`${path}: ${action} needs ref or selector`);
   }

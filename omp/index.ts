@@ -36,6 +36,7 @@ interface PingResult {
   screenshotMetadata?: boolean;
   blur?: boolean;
   saveImage?: boolean;
+  actionText?: boolean;
   userAgent?: string;
 }
 
@@ -645,7 +646,7 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     name: "firefox_act",
     label: "Firefox Act",
     description:
-      "Run one or more UI steps on a Firefox page in order (batch steps like fill→fill→click in one call). Target elements by snapshot `ref` or CSS `selector`. " +
+      "Run one or more UI steps on a Firefox page in order (batch steps like fill→fill→click in one call). Target elements by snapshot `ref` or CSS `selector` (non-wait selector actions also accept `text` or `exactText` to select a unique visible match by element text). " +
       "Actions: click, dblclick, hover, focus, blur (no scroll or synthetic change), fill (replace text), type (append keystrokes), press (use value, not key: Enter, Tab, Escape, Control+a; defaults to focused element; synthetic Backspace does not natively edit contenteditable), " +
       "select (<select>; value = option text/value), check, uncheck, submit (enclosing form), scroll (up|down|top|bottom|pixels; reuse the returned ref for the same list; atEnd is the current physical end), " +
       "wait (selector/text, gone:true, url, or a final anyOf of named alternatives). For search, fill then wait with scope, changed:true and named results/empty markers. Check matched before continuing. " +
@@ -660,6 +661,8 @@ export default function firefoxExtension(pi: ExtensionAPI) {
             action: z.enum(actions),
             ref: z.number().int().optional(),
             ...waitCondition,
+            text: z.string().optional().describe("wait: text substring in scope/document; other actions: require selector and match a unique visible element whose normalized text contains this substring"),
+            exactText: z.string().optional().describe("wait: exact trimmed visible text; other actions: require selector and match a unique visible element whose normalized text equals this string"),
             scope: z.string().optional().describe("wait: CSS region for text, selectors and all anyOf branches. Put frameSelector on the outer wait."),
             changed: z.boolean().optional().describe("wait: require different nonblank rendered text in scope since the preceding fill/type in this batch"),
             loadingSelector: z.string().optional().describe("wait: visible loading marker in scope; aria-busy=true also blocks matching"),

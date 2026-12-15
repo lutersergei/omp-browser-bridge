@@ -179,7 +179,7 @@
     if (role === "link") {
       const rawHref = (el.getAttribute("href") || "").trim();
       if (rawHref && !rawHref.startsWith("javascript:") && rawHref !== "#" && rawHref !== "#!") {
-        const targetUrl = shortUrl(el.href || rawHref);
+        const targetUrl = shortUrl(typeof el.href === "string" ? el.href : rawHref);
         // Suppress redundant target URL if the link's label is identical or trivial match
         if (targetUrl && name?.toLowerCase() !== targetUrl.toLowerCase() && name !== rawHref) {
           parts.push(`→ ${targetUrl}`);
@@ -266,6 +266,47 @@
     return search(root);
   }
 
+  function forEachSelectorDeep(root, selector, visit) {
+    if (!root || isOverlay(root)) return;
+
+    function visitMatches(scope) {
+      // Invalid CSS must fail even when no elements match.
+      for (const el of scope.querySelectorAll(selector)) {
+        if (!isOverlay(el)) visit(el);
+      }
+    }
+
+    visitMatches(root);
+
+    function walk(node) {
+      if (isOverlay(node)) return;
+      const shadow = node.openOrClosedShadowRoot || node.shadowRoot;
+      if (shadow) {
+        visitMatches(shadow);
+        for (const child of shadow.children || []) walk(child);
+      }
+      for (const child of node.children || []) walk(child);
+    }
+
+    if (root.nodeType === 9 || root.nodeType === 11) {
+      for (const child of root.children || []) walk(child);
+    } else {
+      walk(root);
+    }
+  }
+
+  function normalizeText(value) {
+    return String(value ?? "").replace(/\s+/g, " ").trim();
+  }
+
+  function elementText(el) {
+    return normalizeText(el.innerText ?? el.textContent ?? "");
+  }
+
+  function previewText(value, limit = 80) {
+    return JSON.stringify(value.length > limit ? `${value.slice(0, limit - 1)}…` : value);
+  }
+
   function textContentDeep(root, renderedOnly = false) {
     if (!root) return "";
     let text = renderedOnly ? (root.innerText ?? root.textContent ?? "") : (root.innerText || root.textContent || "");
@@ -290,20 +331,29 @@
     return text;
   }
 
-  function snapshot({ mode = "page", scope = "page", selector, frameSelector, maxChars = 10000, offset = 0 } = {}) {
+  function snapshot({ mode = "page", scope = "page", selector, frameSelector, maxChars = 10000, offset = 0, allowMissing = false } = {}) {
     let root = document.body || document.documentElement;
     if (frameSelector) {
       const frame = document.querySelector(frameSelector);
       if (!frame) throw new Error(`No frame matches frameSelector ${frameSelector}`);
+      let doc;
       try {
-        root = frame.contentDocument?.body || frame.contentDocument?.documentElement || root;
+        doc = frame.contentDocument;
       } catch {
+        doc = null;
+      }
+      if (!doc) {
         throw new Error(`Cannot access frame document for ${frameSelector} (cross-origin or sandboxed)`);
       }
+      root = doc.body || doc.documentElement;
+      if (!root) throw new Error(`Frame document is not ready for ${frameSelector}`);
     }
     if (selector) {
       root = querySelectorDeep(root, selector);
-      if (!root) throw new Error(`No element matches selector ${selector}`);
+      if (!root) {
+        if (allowMissing) return { missing: true };
+        throw new Error(`No element matches selector ${selector}`);
+      }
     }
     pruneRefs();
 
@@ -428,7 +478,7 @@
     };
   }
 
-  function resolve({ ref, selector, frameSelector } = {}) {
+  function resolve({ ref, selector, frameSelector, text, exactText } = {}) {
     if (ref !== undefined && ref !== null) {
       const el = byId.get(Number(ref));
       if (!el || !alive(el)) {
@@ -438,6 +488,61 @@
       return el;
     }
     if (selector) {
+      if (text !== undefined || exactText !== undefined) {
+        const exact = exactText !== undefined;
+        const wanted = normalizeText(exact ? exactText : text);
+        if (!wanted) throw new Error(`${exact ? "exactText" : "text"} must be a non-empty string`);
+        const roots = [];
+        if (frameSelector) {
+          const frame = document.querySelector(frameSelector);
+          if (!frame) throw new Error(`No frame matches frameSelector ${frameSelector}`);
+          let doc;
+          try {
+            doc = frame.contentDocument;
+          } catch {
+            doc = null;
+          }
+          if (!doc) throw new Error(`Cannot access frame document for ${frameSelector} (cross-origin or sandboxed)`);
+          if (visible(frame)) roots.push(doc);
+          // Validate selector syntax even when the target frame is currently hidden.
+          else doc.querySelector(selector);
+        } else {
+          roots.push(document);
+          for (const frame of document.querySelectorAll("iframe, frame")) {
+            let doc;
+            try {
+              doc = frame.contentDocument;
+            } catch {
+              doc = null;
+            }
+            if (doc && visible(frame)) roots.push(doc);
+          }
+        }
+        let firstMatch = null;
+        let count = 0;
+        const previews = [];
+        for (const r of roots) {
+          forEachSelectorDeep(r, selector, (el) => {
+            if (!visible(el)) return;
+            const actual = elementText(el);
+            const hit = exact ? actual === wanted : actual.includes(wanted);
+            if (!hit) return;
+            count++;
+            if (!firstMatch) firstMatch = el;
+            if (previews.length < 3) previews.push(previewText(actual));
+          });
+        }
+        const filterLabel = exact ? "exactText" : "text";
+        if (count === 0) {
+          throw new Error(`No visible element matches ${JSON.stringify(selector)} with ${filterLabel} ${JSON.stringify(wanted)}`);
+        }
+        if (count > 1) {
+          const more = count > previews.length ? ", …" : "";
+          const hint = exact ? "Narrow the selector." : "Narrow the selector or use exactText.";
+          throw new Error(`${count} visible elements match ${JSON.stringify(selector)} with ${filterLabel} ${JSON.stringify(wanted)}: ${previews.join(", ")}${more}. ${hint}`);
+        }
+        return firstMatch;
+      }
       let root = document;
       if (frameSelector) {
         const frame = document.querySelector(frameSelector);
@@ -484,9 +589,32 @@
       button: 0,
       ...extra,
     };
-    const Ctor = type.startsWith("pointer") ? (win.PointerEvent || PointerEvent) : (win.MouseEvent || MouseEvent);
-    if (Ctor === win.PointerEvent || Ctor === PointerEvent) Object.assign(init, { pointerId: 1, pointerType: "mouse", isPrimary: true });
+    const isClick = type === "click";
+    const isPointer = type.startsWith("pointer") || isClick;
+    const Ctor = (isPointer ? eventCtor(el, "PointerEvent") : null) || eventCtor(el, "MouseEvent");
+    if (isClick) {
+      const keyboard = init.detail === 0;
+      Object.assign(init, {
+        pointerId: keyboard ? -1 : 1,
+        pointerType: keyboard ? "" : "mouse",
+      });
+      if (keyboard) {
+        init.clientX = 0;
+        init.clientY = 0;
+      }
+    } else if (isPointer) {
+      Object.assign(init, { pointerId: 1, pointerType: "mouse", isPrimary: true });
+    }
     return el.dispatchEvent(new Ctor(type, init));
+  }
+
+  // Non-HTML elements (e.g. SVGElement) lack .click(); fall back to a synthetic PointerEvent click.
+  function activateClick(el, detail = 1) {
+    if (typeof el.click === "function") {
+      el.click();
+      return;
+    }
+    mouse(el, "click", { detail });
   }
 
   function hover(el) {
@@ -510,7 +638,7 @@
       }
       mouse(el, "pointerup", { detail: i });
       mouse(el, "mouseup", { detail: i });
-      el.click();
+      activateClick(el, i);
     }
     if (count === 2) mouse(el, "dblclick", { detail: 2 });
   }
@@ -675,15 +803,17 @@
     if (proceed) {
       if (key === "Enter") {
         if (alive(el) && el.localName === "input" && el.form) el.form.requestSubmit();
-        else if (alive(el) && (["a", "button", "summary"].includes(el.localName) || roleOf(el) === "button")) el.click();
+        else if (alive(el) && (["a", "button", "summary"].includes(el.localName) || roleOf(el) === "button")) activateClick(el, 0);
       } else if (key === " ") {
         if (
-          ["button", "summary"].includes(el.localName) ||
-          (el.localName === "input" && ["checkbox", "radio", "button", "submit", "reset"].includes(el.type)) ||
-          ["button", "checkbox", "radio", "switch"].includes(roleOf(el))
+          alive(el) && (
+            ["button", "summary"].includes(el.localName) ||
+            (el.localName === "input" && ["checkbox", "radio", "button", "submit", "reset"].includes(el.type)) ||
+            ["button", "checkbox", "radio", "switch"].includes(roleOf(el))
+          )
         ) {
-          el.click();
-        } else if ((el.isContentEditable || "value" in el) && !downInit.ctrlKey && !downInit.metaKey) {
+          activateClick(el, 0);
+        } else if (alive(el) && (el.isContentEditable || "value" in el) && !downInit.ctrlKey && !downInit.metaKey) {
           insertChar(el, " ");
         }
       } else if (key === "Tab") {
@@ -1031,7 +1161,7 @@
         hover(el);
         break;
       case "focus":
-        el.focus();
+        el.focus?.();
         break;
       case "blur":
         blurElement(el);

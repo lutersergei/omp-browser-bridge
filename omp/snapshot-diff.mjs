@@ -52,3 +52,46 @@ export class SnapshotHistory {
     return body;
   }
 }
+
+export function createActDiff(takeSnapshot, diffOptions) {
+  const opts = diffOptions && typeof diffOptions === "object" ? diffOptions : {};
+  const selector = typeof opts.selector === "string" && opts.selector.trim() ? opts.selector : undefined;
+  const frameSelector = typeof opts.frameSelector === "string" && opts.frameSelector.trim() ? opts.frameSelector : undefined;
+  const history = new SnapshotHistory();
+  let hadBefore = false;
+
+  async function capture() {
+    const params = selector ? { ...opts, allowMissing: true } : { ...opts };
+    try {
+      return await takeSnapshot(params);
+    } catch (e) {
+      // Exact legacy fallback for add-ons without allowMissing; restrict to unframed selectors
+      // so an older add-on's silent iframe fallback cannot mask an invalid frameSelector.
+      if (selector && !frameSelector && e instanceof Error && e.message === `No element matches selector ${selector}`) {
+        return { missing: true };
+      }
+      throw e;
+    }
+  }
+
+  return {
+    async before() {
+      const snap = await capture();
+      if (snap?.missing) {
+        hadBefore = false;
+        return;
+      }
+      hadBefore = true;
+      history.observe("region", snap, false);
+    },
+    async after() {
+      const snap = await capture();
+      if (snap?.missing) {
+        return hadBefore
+          ? "Snapshot region no longer matches the selector."
+          : "Snapshot region absent before and after.";
+      }
+      return history.observe("region", snap, true);
+    },
+  };
+}

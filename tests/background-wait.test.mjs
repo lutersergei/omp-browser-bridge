@@ -336,3 +336,37 @@ test("saveImage enforces global concurrency, cancels on Pause and stays cancelle
   assert.equal(outcome.ok, false);
   assert.match(outcome.error, /paused/i);
 });
+
+test("content errors containing navigation keywords stop the batch instead of masquerading as page unload", async () => {
+  const seen = [];
+  const { act, call } = await extension("https://example.test/", async (_tabId, { op, args }) => {
+    seen.push({ op, step: args?.action });
+    if (args?.selector === ".navigation-item") {
+      return { ok: false, e: '2 visible elements match ".navigation-item" with text "Navigate": "Navigate back", "Navigate home". Narrow the selector or use exactText.' };
+    }
+    if (args?.selector === "#transport-unload") {
+      throw new Error("Message manager disconnected");
+    }
+    return { ok: true, v: { description: "ok" } };
+  });
+
+  const ping = await call("ping", {});
+  assert.equal(ping.result.actionText, true);
+
+  const failed = await act(
+    { action: "click", selector: ".navigation-item", text: "Navigate" },
+    { action: "click", selector: "#must-not-run" },
+  );
+  assert.equal(failed.ok, true);
+  assert.equal(failed.result.failedStep, 1);
+  assert.match(failed.result.error, /2 visible elements match "\.navigation-item"/);
+  assert.deepEqual(failed.result.steps, []);
+  assert.equal(seen.length, 1);
+
+  // Genuine messaging/transport disconnect still records page unload during a click.
+  seen.length = 0;
+  const unloaded = await act({ action: "click", selector: "#transport-unload" });
+  assert.equal(unloaded.ok, true);
+  assert.equal(unloaded.result.failedStep, undefined);
+  assert.match(unloaded.result.steps[0], /page unloaded during action/);
+});

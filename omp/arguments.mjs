@@ -13,6 +13,7 @@ const fields = {
 };
 
 function waitConditions(step) {
+  if (step?.action !== "wait") return [];
   return Array.isArray(step.anyOf) ? [step, ...step.anyOf] : [step];
 }
 
@@ -29,6 +30,9 @@ export function checkActSupport(info, steps) {
   }
   if (!info?.blur && steps.some(s => s.action === "blur")) {
     throw new Error("Update the Firefox add-on to use blur");
+  }
+  if (!info?.actionText && steps.some(s => s.action !== "wait" && (s.text !== undefined || s.exactText !== undefined))) {
+    throw new Error("Update the Firefox add-on to target actions by text before running this batch");
   }
 }
 
@@ -79,7 +83,15 @@ export function validateOptions(command, options) {
   if (!Object.hasOwn(fields, command)) throw new Error("Unknown operation; see zen-bridge --help");
   checkKeys(options, fields[command], command);
   if (command === "act") {
-    if (options.diff !== undefined && typeof options.diff !== "boolean") checkKeys(options.diff, snapshot, "act.diff");
+    if (options.diff !== undefined && typeof options.diff !== "boolean") {
+      checkKeys(options.diff, snapshot, "act.diff");
+      if (options.diff.selector !== undefined && (typeof options.diff.selector !== "string" || !options.diff.selector.trim())) {
+        throw new Error("act.diff: invalid selector");
+      }
+      if (options.diff.frameSelector !== undefined && (typeof options.diff.frameSelector !== "string" || !options.diff.frameSelector.trim())) {
+        throw new Error("act.diff: invalid frameSelector");
+      }
+    }
     return validateSteps(options.steps, options.timeoutMs);
   }
   if (command === "saveImage") {

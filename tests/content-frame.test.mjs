@@ -1310,3 +1310,351 @@ test("content: saveImage supports data/blob/same-origin/CORS via content.fetch, 
   assert.equal(failNoContent.ok, false);
   assert.match(failNoContent.e, /content\.fetch.*unavailable/);
 });
+
+test("content: SVG click, dblclick, Enter/Space activation use PointerEvent fallback and describe handles SVGAnimatedString href", async () => {
+  const makeEventClass = (kind) => class {
+    constructor(type, init = {}) {
+      this.kind = kind;
+      this.type = type;
+      Object.assign(this, init);
+    }
+  };
+  const MouseEvent = makeEventClass("MouseEvent");
+  const PointerEvent = makeEventClass("PointerEvent");
+  const KeyboardEvent = makeEventClass("KeyboardEvent");
+  const FramePointerEvent = makeEventClass("FramePointerEvent");
+  const FrameMouseEvent = makeEventClass("FrameMouseEvent");
+
+  const win = { MouseEvent, PointerEvent, KeyboardEvent, location: { href: "https://genotek.test/tree" } };
+  const frameWin = { MouseEvent: FrameMouseEvent, PointerEvent: FramePointerEvent, KeyboardEvent };
+  const doc = {
+    nodeType: 9,
+    defaultView: win,
+    location: win.location,
+    children: [],
+    querySelectorAll: () => [],
+  };
+
+  function makeSvgNode({ id, role = null, hrefObj = null, hrefAttr = null, ownerDoc = doc } = {}) {
+    const events = [];
+    const node = {
+      id,
+      localName: hrefObj ? "a" : "g",
+      isConnected: true,
+      ownerDocument: ownerDoc,
+      children: [],
+      ...(hrefObj ? { href: hrefObj } : {}),
+      getAttribute: (k) => (k === "role" ? role : k === "href" ? hrefAttr : null),
+      hasAttribute: (k) => (k === "href" ? hrefAttr !== null : false),
+      getBoundingClientRect: () => ({ left: 100, top: 200, width: 40, height: 20 }),
+      scrollIntoView() {},
+      dispatchEvent(ev) {
+        events.push(ev);
+        return true;
+      },
+      events,
+    };
+    return node;
+  }
+
+  const svgCard = makeSvgNode({ id: "node_1" });
+  const svgBtn = makeSvgNode({ id: "svg-btn", role: "button" });
+  const svgLink = makeSvgNode({ id: "svg-link", hrefObj: { baseVal: "/person/42" }, hrefAttr: "/person/42" });
+  const iframeDoc = { nodeType: 9, defaultView: frameWin, children: [], querySelector: (s) => (s === "#in-frame" ? frameSvg : null), querySelectorAll: () => [] };
+  const frameSvg = makeSvgNode({ id: "in-frame", ownerDoc: iframeDoc });
+  const iframeEl = { contentDocument: iframeDoc };
+
+  let htmlNativeClicks = 0;
+  const htmlBtn = {
+    localName: "button",
+    isConnected: true,
+    ownerDocument: doc,
+    children: [],
+    getAttribute: () => null,
+    hasAttribute: () => false,
+    getBoundingClientRect: () => ({ left: 10, top: 20, width: 80, height: 30 }),
+    scrollIntoView() {},
+    focus() {},
+    click() { htmlNativeClicks++; },
+    dispatchEvent() { return true; },
+  };
+
+  doc.querySelector = (sel) => ({
+    "#node_1": svgCard,
+    "#svg-btn": svgBtn,
+    "#svg-link": svgLink,
+    "#html-btn": htmlBtn,
+    "#tree-frame": iframeEl,
+  }[sel] || null);
+
+  const { handle } = loadContent(doc, win, { MouseEvent, PointerEvent, KeyboardEvent });
+
+  // 1. Single click on SVG falls back to PointerEvent("click") with pointerId: 1, detail: 1, centered coords.
+  const r1 = await handle({ op: "act", args: { action: "click", selector: "#node_1" } }, { id: "bridge" });
+  assert.equal(r1.ok, true, r1.e);
+  const clickEv = svgCard.events.find(e => e.type === "click");
+  assert.ok(clickEv, "SVG click must dispatch click event");
+  assert.equal(clickEv.kind, "PointerEvent");
+  assert.equal(clickEv.detail, 1);
+  assert.equal(clickEv.button, 0);
+  assert.equal(clickEv.pointerId, 1);
+  assert.equal(clickEv.pointerType, "mouse");
+  assert.equal(clickEv.clientX, 120);
+  assert.equal(clickEv.clientY, 210);
+  assert.equal(clickEv.bubbles, true);
+  assert.equal(clickEv.cancelable, true);
+  assert.equal(clickEv.composed, true);
+
+  // 2. Double click on SVG emits detail 1, detail 2, then MouseEvent dblclick.
+  svgCard.events.length = 0;
+  const r2 = await handle({ op: "act", args: { action: "dblclick", selector: "#node_1" } }, { id: "bridge" });
+  assert.equal(r2.ok, true, r2.e);
+  const clickTypes = svgCard.events.filter(e => e.type === "click" || e.type === "dblclick");
+  assert.deepEqual(clickTypes.map(e => [e.type, e.kind, e.detail]), [
+    ["click", "PointerEvent", 1],
+    ["click", "PointerEvent", 2],
+    ["dblclick", "MouseEvent", 2],
+  ]);
+
+  // 3. Keyboard Enter and Space activation on SVG role="button" uses keyboard PointerEvent click (detail:0, pointerId:-1, pointerType:"").
+  const rEnter = await handle({ op: "act", args: { action: "press", selector: "#svg-btn", value: "Enter" } }, { id: "bridge" });
+  assert.equal(rEnter.ok, true, rEnter.e);
+  const enterClick = svgBtn.events.find(e => e.type === "click");
+  assert.equal(enterClick.kind, "PointerEvent");
+  assert.equal(enterClick.detail, 0);
+  assert.equal(enterClick.pointerId, -1);
+  assert.equal(enterClick.pointerType, "");
+  assert.equal(enterClick.clientX, 0);
+  assert.equal(enterClick.clientY, 0);
+
+  svgBtn.events.length = 0;
+  const rSpace = await handle({ op: "act", args: { action: "press", selector: "#svg-btn", value: " " } }, { id: "bridge" });
+  assert.equal(rSpace.ok, true, rSpace.e);
+  const spaceClick = svgBtn.events.find(e => e.type === "click");
+  assert.equal(spaceClick.kind, "PointerEvent");
+  assert.equal(spaceClick.detail, 0);
+  assert.equal(spaceClick.pointerId, -1);
+
+  // 4. Space activation respects alive(el) when keydown disconnects the element.
+  svgBtn.events.length = 0;
+  const origDispatch = svgBtn.dispatchEvent.bind(svgBtn);
+  svgBtn.dispatchEvent = (ev) => {
+    const res = origDispatch(ev);
+    if (ev.type === "keydown") svgBtn.isConnected = false;
+    return res;
+  };
+  await handle({ op: "act", args: { action: "press", selector: "#svg-btn", value: " " } }, { id: "bridge" });
+  assert.equal(svgBtn.events.some(e => e.type === "click"), false, "Disconnected element must not receive Space click");
+  svgBtn.isConnected = true;
+
+  // 5. HTML button preserves native .click().
+  const rHtml = await handle({ op: "act", args: { action: "click", selector: "#html-btn" } }, { id: "bridge" });
+  assert.equal(rHtml.ok, true, rHtml.e);
+  assert.equal(htmlNativeClicks, 1);
+
+  // 6. SVG <a> with SVGAnimatedString href describes rawHref safely (no [object Object]).
+  const rLink = await handle({ op: "act", args: { action: "click", selector: "#svg-link" } }, { id: "bridge" });
+  assert.equal(rLink.ok, true, rLink.e);
+  const linkDesc = typeof rLink.v === "string" ? rLink.v : rLink.v?.description;
+  assert.match(linkDesc, /\/person\/42/);
+  assert.doesNotMatch(linkDesc, /object Object/);
+
+  // 7. SVG inside iframe uses iframe's PointerEvent realm.
+  const rFrame = await handle({ op: "act", args: { action: "click", selector: "#in-frame", frameSelector: "#tree-frame" } }, { id: "bridge" });
+  assert.equal(rFrame.ok, true, rFrame.e);
+  assert.equal(frameSvg.events.find(e => e.type === "click")?.kind, "FramePointerEvent");
+});
+
+test("content: snapshot allowMissing handles absent selectors and rejects inaccessible frames strictly", async () => {
+  const win = { innerWidth: 1000, innerHeight: 800, scrollY: 0, location: { href: "https://example.test/" } };
+  const body = {
+    nodeType: 1,
+    localName: "body",
+    children: [],
+    childNodes: [],
+    querySelector(sel) {
+      if (sel === "[") throw new SyntaxError("invalid selector");
+      return null;
+    },
+  };
+  const doc = {
+    nodeType: 9,
+    title: "Test",
+    body,
+    documentElement: { scrollHeight: 800 },
+    querySelector(sel) {
+      if (sel === "#blocked-frame") return { contentDocument: null };
+      return null;
+    },
+  };
+  const { handle } = loadContent(doc, win);
+
+  // Strict snapshot throws when missing.
+  const strictRes = await handle({ op: "snapshot", args: { selector: ".tree-popup" } }, { id: "bridge" });
+  assert.equal(strictRes.ok, false);
+  assert.equal(strictRes.e, "No element matches selector .tree-popup");
+
+  // allowMissing returns { missing: true } for valid absent selector.
+  const missingRes = await handle({ op: "snapshot", args: { selector: ".tree-popup", allowMissing: true } }, { id: "bridge" });
+  assert.equal(missingRes.ok, true);
+  assert.deepEqual({ ...missingRes.v }, { missing: true });
+
+  // Invalid CSS still fails even with allowMissing: true.
+  const badCss = await handle({ op: "snapshot", args: { selector: "[", allowMissing: true } }, { id: "bridge" });
+  assert.equal(badCss.ok, false);
+  assert.match(badCss.e, /invalid selector/);
+
+  // Inaccessible frame throws instead of silently falling back to top-level document.
+  const blockedFrame = await handle({ op: "snapshot", args: { frameSelector: "#blocked-frame", selector: ".tree-popup", allowMissing: true } }, { id: "bridge" });
+  assert.equal(blockedFrame.ok, false);
+  assert.match(blockedFrame.e, /Cannot access frame document for #blocked-frame/);
+});
+
+test("content: action text and exactText resolve unique visible targets across shadow roots and frames with strict ambiguity checks", async () => {
+  const makeEventClass = () => class { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } };
+  const MouseEvent = makeEventClass();
+  const PointerEvent = makeEventClass();
+  const win = { MouseEvent, PointerEvent, location: { href: "https://genotek.test/" } };
+
+  const sideEffects = [];
+  function makeItem(text, { visible = true, overlay = false, children = [], shadowRoot = null, openOrClosedShadowRoot = null, cls = "autocomplete-item" } = {}) {
+    return {
+      localName: "div",
+      isConnected: true,
+      innerText: text,
+      children,
+      shadowRoot,
+      openOrClosedShadowRoot,
+      ownerDocument: null,
+      cls,
+      getAttribute: () => null,
+      hasAttribute: (k) => (k === "data-omp-agent-overlay" ? overlay : false),
+      checkVisibility: () => visible,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 24 }),
+      scrollIntoView() { sideEffects.push(`scroll:${text}`); },
+      click() { sideEffects.push(`click:${text}`); },
+      dispatchEvent() { return true; },
+    };
+  }
+
+  let topMatches = [];
+  let topChildren = [];
+  let frames = [];
+  const doc = {
+    nodeType: 9,
+    defaultView: win,
+    location: win.location,
+    get children() { return topChildren; },
+    querySelector(sel) {
+      if (sel === "[") throw new SyntaxError("invalid selector");
+      if (sel === "#hidden-frame") return frames.find(f => f.id === "hidden-frame") || null;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === "[") throw new SyntaxError("invalid selector");
+      if (sel === "iframe, frame") return frames;
+      return topMatches;
+    },
+  };
+  const attachDoc = (items, d = doc) => { for (const i of items) i.ownerDocument = d; return items; };
+
+  const { handle } = loadContent(doc, win, { MouseEvent, PointerEvent });
+
+  // 1. Unique visible Cyrillic substring skips hidden duplicate and collapses whitespace.
+  const hiddenDup = makeItem("Ферганская обл, Учкуприк", { visible: false });
+  const visibleTarget = makeItem("  Ферганская\n  обл,  Учкуприк  ", { visible: true });
+  const otherCity = makeItem("Гузарский р-н, Учкуприк", { visible: true });
+  topMatches = attachDoc([hiddenDup, otherCity, visibleTarget]);
+  topChildren = topMatches;
+
+  const r1 = await handle({ op: "act", args: { action: "click", selector: ".autocomplete-item", text: "Ферганская" } }, { id: "bridge" });
+  assert.equal(r1.ok, true, r1.e);
+  assert.ok(sideEffects.includes(`click:${visibleTarget.innerText}`));
+
+  // 2. exactText matches normalized whitespace exactly and distinguishes similar substrings.
+  sideEffects.length = 0;
+  const r2 = await handle({ op: "act", args: { action: "click", selector: ".autocomplete-item", exactText: "Ферганская обл, Учкуприк" } }, { id: "bridge" });
+  assert.equal(r2.ok, true, r2.e);
+  assert.ok(sideEffects.includes(`click:${visibleTarget.innerText}`));
+
+  // 3. Sibling ambiguity fails with previews and triggers ZERO side effects; >3 matches caps previews at 3.
+  sideEffects.length = 0;
+  const rAmb = await handle({ op: "act", args: { action: "click", selector: ".autocomplete-item", text: "Учкуприк" } }, { id: "bridge" });
+  assert.equal(rAmb.ok, false);
+  assert.match(rAmb.e, /2 visible elements match "\.autocomplete-item" with text "Учкуприк"/);
+  assert.match(rAmb.e, /Гузарский р-н, Учкуприк/);
+  assert.match(rAmb.e, /Ферганская обл, Учкуприк/);
+  assert.deepEqual(sideEffects, [], "Ambiguity must not scroll or click");
+
+  topMatches = attachDoc([makeItem("Item 1"), makeItem("Item 2"), makeItem("Item 3"), makeItem("Item 4")]);
+  topChildren = topMatches;
+  const rFour = await handle({ op: "act", args: { action: "click", selector: ".autocomplete-item", text: "Item" } }, { id: "bridge" });
+  assert.equal(rFour.ok, false);
+  assert.match(rFour.e, /4 visible elements match.*"Item 1", "Item 2", "Item 3", …/);
+  assert.doesNotMatch(rFour.e, /Item 4/);
+
+  // 4. Nested ambiguity (ancestor + descendant both matching selector + text) fails cleanly with zero side effects.
+  sideEffects.length = 0;
+  const child = makeItem("Ферганская обл, Учкуприк");
+  const parent = makeItem("Ферганская обл, Учкуприк", { children: [child] });
+  topMatches = attachDoc([parent, child]);
+  topChildren = [parent];
+  const rNested = await handle({ op: "act", args: { action: "click", selector: ".autocomplete-item", exactText: "Ферганская обл, Учкуприк" } }, { id: "bridge" });
+  assert.equal(rNested.ok, false);
+  assert.match(rNested.e, /2 visible elements match.*exactText/);
+  assert.deepEqual(sideEffects, []);
+
+  // 5. Shadow root matches are found while overlay and its shadow subtree are excluded.
+  sideEffects.length = 0;
+  const shadowHit = makeItem("Shadow City");
+  const overlayHit = makeItem("Shadow City", { overlay: true });
+  const overlayShadowChild = makeItem("Shadow City");
+  const overlayHost = makeItem("", {
+    overlay: true,
+    openOrClosedShadowRoot: { children: [overlayShadowChild], querySelectorAll: () => [overlayShadowChild] },
+  });
+  const cardHost = makeItem("", {
+    openOrClosedShadowRoot: { children: [shadowHit], querySelectorAll: () => [shadowHit] },
+  });
+  attachDoc([shadowHit, overlayHit, overlayShadowChild, overlayHost, cardHost]);
+  topMatches = [overlayHit];
+  topChildren = [overlayHost, cardHost];
+  const rShadow = await handle({ op: "act", args: { action: "click", selector: ".autocomplete-item", exactText: "Shadow City" } }, { id: "bridge" });
+  assert.equal(rShadow.ok, true, rShadow.e);
+  assert.ok(sideEffects.includes("click:Shadow City"));
+
+  // 6. Cross-frame ambiguity (top + visible iframe) fails; hidden iframe is ignored.
+  sideEffects.length = 0;
+  const topCity = makeItem("Томск");
+  const frameCity = makeItem("Томск");
+  const visibleFrameDoc = { nodeType: 9, defaultView: win, children: [frameCity], querySelectorAll: () => [frameCity], querySelector: () => frameCity };
+  attachDoc([frameCity], visibleFrameDoc);
+  const visibleFrame = { id: "vis-frame", checkVisibility: () => true, contentDocument: visibleFrameDoc };
+  const hiddenFrameDoc = {
+    nodeType: 9, defaultView: win, children: [frameCity],
+    querySelectorAll: () => [frameCity],
+    querySelector(sel) { if (sel === "[") throw new SyntaxError("invalid selector"); return frameCity; },
+  };
+  const hiddenFrame = { id: "hidden-frame", checkVisibility: () => false, contentDocument: hiddenFrameDoc };
+
+  topMatches = attachDoc([topCity]);
+  topChildren = [topCity];
+  frames = [visibleFrame];
+  const rCross = await handle({ op: "act", args: { action: "click", selector: ".autocomplete-item", text: "Томск" } }, { id: "bridge" });
+  assert.equal(rCross.ok, false);
+  assert.match(rCross.e, /2 visible elements match/);
+  assert.deepEqual(sideEffects, []);
+
+  // Hidden iframe match does NOT cause ambiguity and explicit hidden frameSelector returns 0 matches (while validating CSS).
+  frames = [hiddenFrame];
+  const rHiddenIgnored = await handle({ op: "act", args: { action: "click", selector: ".autocomplete-item", text: "Томск" } }, { id: "bridge" });
+  assert.equal(rHiddenIgnored.ok, true, rHiddenIgnored.e);
+
+  const rHiddenExplicit = await handle({ op: "act", args: { action: "click", selector: ".autocomplete-item", frameSelector: "#hidden-frame", text: "Томск" } }, { id: "bridge" });
+  assert.equal(rHiddenExplicit.ok, false);
+  assert.match(rHiddenExplicit.e, /No visible element matches/);
+
+  const rHiddenBadCss = await handle({ op: "act", args: { action: "click", selector: "[", frameSelector: "#hidden-frame", text: "Томск" } }, { id: "bridge" });
+  assert.equal(rHiddenBadCss.ok, false);
+  assert.match(rHiddenBadCss.e, /invalid selector/);
+});

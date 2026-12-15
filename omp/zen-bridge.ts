@@ -7,7 +7,7 @@ import { actions } from "../firefox/steps.js";
 import { checkActSupport, checkAttributeSupport, checkSaveImageSupport, checkTableResult, validateOptions } from "./arguments.mjs";
 import { writeSavedImage } from "./image-file.mjs";
 import { type ActResult, stageFiles } from "./index.ts";
-import { SnapshotHistory } from "./snapshot-diff.mjs";
+import { createActDiff } from "./snapshot-diff.mjs";
 import { findMatchingTabs } from "./tab-target.mjs";
 
 const extractHelp = `zen-bridge extract HANDLE JSON | -
@@ -32,6 +32,13 @@ const actHelp = `zen-bridge act HANDLE JSON | -
   {"steps":[{"action":"click","ref":3},{"action":"wait","selector":"[role=status]","exactText":"Saved","timeoutMs":5000}],"diff":{"selector":"main"}}
   steps: nonempty array. Actions: ${actions.join(", ")}.
   Target by ref from snapshot or CSS selector (optional frameSelector).
+  Text targeting (status.actionText): non-wait actions with selector accept
+    either text (case-sensitive substring) or exactText (case-sensitive exact
+    match after whitespace collapse/trim), without ref. Filters to visible
+    matches across shadow roots and visible frames and fails on 0 or 2+ matches
+    (including nested matches). Unlike wait (where text searches the document
+    or scope), action text matches the target element's own text. For CDK/portal
+    dropdowns attached outside a popup, scope the selector to the overlay container.
   fill: replace text; type: append; select: option text/value. Supply value.
     To clear a field explicitly pass "value":"" with fill.
   blur: remove focus from the target element without scrolling or synthetic change.
@@ -67,7 +74,9 @@ const actHelp = `zen-bridge act HANDLE JSON | -
     and aria-busy=true suppress matches. changed:true compares nonblank visible
     text with the region just before the preceding fill/type in this batch.
     Identical results time out. Use an explicit empty marker, never a blank list.
-  Root options: diff (snapshot options for before/after comparison), timeoutMs
+  Root options: diff (snapshot options for before/after comparison; missing
+    diff.selector before/after is handled cleanly, returning a baseline when
+    a region appears or an absence notice if it disappears), timeoutMs
   (navigation wait per action, default 15000). Stops on error; do not retry blindly.
   Step failure: exit 1, JSON on stderr with error, steps already completed and
   failedStep (1-based). A click is not proof of a save. Verify before retrying.
@@ -90,7 +99,7 @@ object or '-' for stdin. Output is JSON. Failed actions exit nonzero; do not ret
              {"kind":"items","selector":".card","fields":{"text":":scope","url":{"selector":"a","attr":"href"},"w":{"selector":"img","prop":"naturalWidth"}}}
   act        {"steps":[{"action":"click","ref":3},{"action":"wait","selector":"[role=status]","exactText":"Saved"}],"diff":{"selector":"main"}}
              Actions: ${actions.join(", ")}.
-             ref or selector (+frameSelector); fill/type/select/scroll use value; upload uses files.
+             ref or selector (+frameSelector; +text/exactText for unique visible target, status.actionText); fill/type/select/scroll use value; upload uses files.
              press: {"action":"press","value":"Backspace"} (not "key"); synthetic, no native contenteditable edits.
              wait: selector, frameSelector, text, url, gone, exactText, exactValue, image:"decoded" (+previousSrc), timeoutMs
              Final wait: anyOf with named conditions returns matched. See act --help.
@@ -125,6 +134,7 @@ type Info = {
   screenshotMetadata?: boolean;
   blur?: boolean;
   saveImage?: boolean;
+  actionText?: boolean;
 };
 type Params = Record<string, unknown>;
 type Step = { action: string; files?: string[]; timeoutMs?: number };
@@ -184,7 +194,7 @@ async function execute(bridge: FirefoxBridge, cmd: string, arg: string, p: Param
     waitAnyOf: !!info.waitAnyOf, scopedWait: !!info.scopedWait, scrollMetrics: !!info.scrollMetrics,
     extractAttributes: !!info.extractAttributes, extractProperties: !!info.extractProperties,
     imageWait: !!info.imageWait, screenshotMetadata: !!info.screenshotMetadata,
-    blur: !!info.blur, saveImage: !!info.saveImage,
+    blur: !!info.blur, saveImage: !!info.saveImage, actionText: !!info.actionText,
   };
   if (cmd === "open") return describe(info, await bridge.call<Tab>("tabs", { action: "open", url: webUrl(arg) }));
   if (cmd === "find") {
@@ -204,12 +214,13 @@ async function execute(bridge: FirefoxBridge, cmd: string, arg: string, p: Param
   if (cmd === "act") {
     const steps = p.steps as Step[];
     checkActSupport(info, steps);
-    const history = new SnapshotHistory();
-    const observe = async (diff: boolean) => {
-      const snap = await bridge.call<{ url: string; documentId: string; text: string }>("snapshot", { ...p.diff as Params, tabId });
-      return history.observe("region", snap, diff);
-    };
-    if (p.diff) await observe(false);
+    const actDiff = p.diff
+      ? createActDiff(
+          (params: Params) => bridge.call<{ url: string; documentId: string; text: string; missing?: boolean }>("snapshot", { ...params, tabId }),
+          p.diff,
+        )
+      : null;
+    if (actDiff) await actDiff.before();
     for (const step of steps) {
       if (step.action === "upload") step.files = await stageFiles(step.files, process.cwd(), chunk => bridge.call("stageFile", chunk));
     }
@@ -219,8 +230,8 @@ async function execute(bridge: FirefoxBridge, cmd: string, arg: string, p: Param
       result.failedStep ??= result.steps.length + 1;
       return result;
     }
-    if (!p.diff) return result;
-    try { return { ...result, diff: await observe(true) }; }
+    if (!actDiff) return result;
+    try { return { ...result, diff: await actDiff.after() }; }
     catch (e) { return { ...result, diff: null, diffError: e instanceof Error ? e.message : String(e) }; }
   }
   if (cmd === "save-image") {

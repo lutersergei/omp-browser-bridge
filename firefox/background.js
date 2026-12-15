@@ -499,7 +499,10 @@ function scriptError(e) {
   return e instanceof Error ? e : new Error(m);
 }
 
+class ContentOperationError extends Error {}
+
 function isNavigationError(e) {
+  if (e instanceof ContentOperationError) return false;
   return /Message manager disconnected|context unloaded|navigat|No matching message handler|Actor .* destroyed|Could not establish connection|Receiving end does not exist/i.test(String(e?.message || e));
 }
 
@@ -544,7 +547,7 @@ async function sendTab(tabId, op, args, timeoutMs = 15000, shouldAbort) {
   };
   const res = await withTimeout(run(), timeoutMs, "Page script");
   if (!res) throw new Error("Page script returned nothing (page may be navigating)");
-  if (!res.ok) throw new Error(res.e);
+  if (!res.ok) throw new ContentOperationError(res.e);
   return res.v;
 }
 
@@ -655,7 +658,7 @@ async function executeEval(tabId, code, args = [], frameSelector, timeoutMs = 15
   };
   const res = await withTimeout(run(), timeoutMs, "Page script");
   if (!res) throw new Error("Page script returned nothing (page may be navigating)");
-  if (!res.ok) throw new Error(res.e);
+  if (!res.ok) throw new ContentOperationError(res.e);
   return res.v;
 }
 
@@ -905,7 +908,7 @@ const methods = {
       version: VERSION, paused, browserSession, userAgent: navigator.userAgent,
       exactWait: true, waitAnyOf: true, scopedWait: true, scrollMetrics: true,
       extractAttributes: true, extractProperties: true, imageWait: true, screenshotMetadata: true,
-      blur: true, saveImage: true,
+      blur: true, saveImage: true, actionText: true,
       tabHandoff: sessions !== null,
     };
   },
