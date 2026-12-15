@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { FirefoxBridge } from "./client.ts";
 import { actions } from "../firefox/steps.js";
-import { checkAttributeSupport, checkTableResult, checkWaitSupport, validateOptions } from "./arguments.mjs";
+import { checkActSupport, checkAttributeSupport, checkSaveImageSupport, checkTableResult, validateOptions } from "./arguments.mjs";
+import { writeSavedImage } from "./image-file.mjs";
 import { type ActResult, stageFiles } from "./index.ts";
 import { SnapshotHistory } from "./snapshot-diff.mjs";
 import { findMatchingTabs } from "./tab-target.mjs";
@@ -33,6 +34,7 @@ const actHelp = `zen-bridge act HANDLE JSON | -
   Target by ref from snapshot or CSS selector (optional frameSelector).
   fill: replace text; type: append; select: option text/value. Supply value.
     To clear a field explicitly pass "value":"" with fill.
+  blur: remove focus from the target element without scrolling or synthetic change.
   press: {"action":"press","value":"Enter"} (not "key"); also "Control+a".
     Defaults to the focused element. Synthetic key events do not perform native
     contenteditable edits: Backspace can succeed without deleting in ProseMirror or TipTap.
@@ -48,7 +50,10 @@ const actHelp = `zen-bridge act HANDLE JSON | -
     (trimmed visible text) or exactValue (including ""); omit text and gone.
     For images (status.imageWait): selector + image:"decoded" (requires
     timeoutMs > 0; checks visible HTML <img>, complete, naturalWidth > 0, and
-    decode()). Optional non-empty previousSrc requires exact img.currentSrc to
+    decode()). Target the specific image selector (not broad "img" when icons
+    precede it); discover it first with extract on "img" using id/class/naturalWidth/rectWidth
+    (omit currentSrc during discovery to stay within the 30 KB record budget).
+    Optional non-empty previousSrc requires exact img.currentSrc to
     change before decoding; proves the chosen resource URL changed, not pixel
     identity. Works inside anyOf and scope (without changed).
   Final step only: {"action":"wait","timeoutMs":5000,"anyOf":[{"name":"error","selector":"[role=alert]"},{"name":"confirm","selector":"[role=dialog]"},{"name":"saved","selector":"#status","exactText":"Saved"}]}
@@ -70,7 +75,7 @@ const actHelp = `zen-bridge act HANDLE JSON | -
   steps, matched (if applicable), diff:null and diffError. Do not repeat the action.`;
 
 const help = `zen-bridge status | find 'title or URL fragment' | open URL | receive [label]
-zen-bridge snapshot|extract|act|download|screenshot|navigate|eval HANDLE [JSON|-]
+zen-bridge snapshot|extract|act|download|save-image|screenshot|navigate|eval HANDLE [JSON|-]
 zen-bridge activate|close HANDLE
 
 find returns one tab or {candidates:[...]} on success. No match exits 1.
@@ -90,6 +95,10 @@ object or '-' for stdin. Output is JSON. Failed actions exit nonzero; do not ret
              wait: selector, frameSelector, text, url, gone, exactText, exactValue, image:"decoded" (+previousSrc), timeoutMs
              Final wait: anyOf with named conditions returns matched. See act --help.
   download   {"selector":"a[download]"}  (expectedUrl for buttons)
+  save-image {"selector":"#imgPage","timeoutMs":30000}  (status.saveImage; ref or selector, +frameSelector with selector)
+             Saves a visible ready HTML <img> (JPEG/PNG/WebP, up to 16 MiB) to a private temp file without re-encoding.
+             Supports data:, blob:, same-origin HTTP(S) and anonymous CORS HTTP(S) in page context (no <canvas>).
+             Returns {"status":"complete","path":"...","size":...,"mimeType":"...","naturalWidth":...,"naturalHeight":...,"source":"http|blob|data"}.
   screenshot HANDLE                          current viewport; JSON optional (same as '{}')
   screenshot HANDLE '{"selector":"main"}'    capture the element in document coordinates (clipped to nested scrollports)
   screenshot HANDLE '{"fullPage":true}'      whole page, up to 16384 CSS px high
@@ -114,6 +123,8 @@ type Info = {
   extractProperties?: boolean;
   imageWait?: boolean;
   screenshotMetadata?: boolean;
+  blur?: boolean;
+  saveImage?: boolean;
 };
 type Params = Record<string, unknown>;
 type Step = { action: string; files?: string[]; timeoutMs?: number };
@@ -173,6 +184,7 @@ async function execute(bridge: FirefoxBridge, cmd: string, arg: string, p: Param
     waitAnyOf: !!info.waitAnyOf, scopedWait: !!info.scopedWait, scrollMetrics: !!info.scrollMetrics,
     extractAttributes: !!info.extractAttributes, extractProperties: !!info.extractProperties,
     imageWait: !!info.imageWait, screenshotMetadata: !!info.screenshotMetadata,
+    blur: !!info.blur, saveImage: !!info.saveImage,
   };
   if (cmd === "open") return describe(info, await bridge.call<Tab>("tabs", { action: "open", url: webUrl(arg) }));
   if (cmd === "find") {
@@ -191,7 +203,7 @@ async function execute(bridge: FirefoxBridge, cmd: string, arg: string, p: Param
   if (cmd === "close" || cmd === "activate") return bridge.call("tabs", { action: cmd, tabId });
   if (cmd === "act") {
     const steps = p.steps as Step[];
-    checkWaitSupport(info, steps);
+    checkActSupport(info, steps);
     const history = new SnapshotHistory();
     const observe = async (diff: boolean) => {
       const snap = await bridge.call<{ url: string; documentId: string; text: string }>("snapshot", { ...p.diff as Params, tabId });
@@ -210,6 +222,19 @@ async function execute(bridge: FirefoxBridge, cmd: string, arg: string, p: Param
     if (!p.diff) return result;
     try { return { ...result, diff: await observe(true) }; }
     catch (e) { return { ...result, diff: null, diffError: e instanceof Error ? e.message : String(e) }; }
+  }
+  if (cmd === "save-image") {
+    checkSaveImageSupport(info);
+    const timeoutMs = Number(p.timeoutMs ?? 30_000) + 5000;
+    const raw = await bridge.call<{
+      data: string;
+      size: number;
+      mimeType: string;
+      naturalWidth: number;
+      naturalHeight: number;
+      source: string;
+    }>("saveImage", { ...p, tabId }, { timeoutMs });
+    return writeSavedImage(raw);
   }
   if (cmd === "screenshot") {
     type ShotRect = { x?: number; y?: number; width: number; height: number };

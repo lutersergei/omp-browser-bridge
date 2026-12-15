@@ -4,8 +4,8 @@
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.2.x   | :white_check_mark: |
-| < 0.2.0 | :x:                |
+| 0.3.x   | :white_check_mark: |
+| < 0.3.0 | :x:                |
 
 ## Reporting a Vulnerability
 
@@ -79,6 +79,7 @@ The native messaging host manifest specifies `allowed_extensions: ["omp-zen-brid
 4. **Immediate Pause Enforcement**:
    - Pausing agent control immediately aborts multi-step batches in `firefox_act` and stops polling wait loops.
 5. **Payload and Buffer Limits**:
-   - Host limits requests to 1 MB to prevent native messaging channel termination and caps socket buffer memory at 64 MB.
-6. **No Network Requests**:
-   - The add-on and native messaging host make zero external network requests (`data_collection_permissions: none`).
+   - Host limits host-to-extension requests to 1 MB (Firefox native messaging limit) and caps inbound extension responses and client socket line buffers at 64 MiB. `save-image` enforces a 16 MiB binary limit with streaming byte counting and a single active transfer at a time.
+6. **No Telemetry & Scoped Page Resource Reads**:
+   - The add-on and native messaging host make zero telemetry, analytics, or third-party backend requests.
+   - `firefox_save_image` / `zen-bridge save-image` requires `exec` approval in `omp`, verifies a visible loaded HTML `<img>`, and reads `blob:` / HTTP(S) resources strictly via page-context `content.fetch()` (same-origin credentials only, anonymous CORS without cookies for cross-origin, `redirect: "error"`, `referrerPolicy: "no-referrer"`), never using privileged extension `fetch`, with `AbortController` cancellation on Pause or timeout.

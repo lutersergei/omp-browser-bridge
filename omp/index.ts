@@ -3,7 +3,8 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { actions, extractProperties, validateSteps } from "../firefox/steps.js";
 import { FirefoxBridge, getSocketDir, ZEN_ADDON_INSTALL } from "./client.ts";
-import { checkAttributeSupport, checkTableResult, checkWaitSupport } from "./arguments.mjs";
+import { checkActSupport, checkAttributeSupport, checkSaveImageSupport, checkTableResult } from "./arguments.mjs";
+import { writeSavedImage } from "./image-file.mjs";
 import { SnapshotHistory } from "./snapshot-diff.mjs";
 import { findMatchingTab, TabSelection } from "./tab-target.mjs";
 import { checkHostStatus, installHost, uninstallHost } from "../scripts/install-host.mjs";
@@ -33,6 +34,8 @@ interface PingResult {
   extractProperties?: boolean;
   imageWait?: boolean;
   screenshotMetadata?: boolean;
+  blur?: boolean;
+  saveImage?: boolean;
   userAgent?: string;
 }
 
@@ -75,7 +78,7 @@ interface Screenshot {
   scale?: number;
 }
 
-const TOOL_NAMES = ["firefox_tabs", "firefox_navigate", "firefox_snapshot", "firefox_act", "firefox_eval", "firefox_screenshot", "firefox_download", "firefox_extract"];
+const TOOL_NAMES = ["firefox_tabs", "firefox_navigate", "firefox_snapshot", "firefox_act", "firefox_eval", "firefox_screenshot", "firefox_download", "firefox_save_image", "firefox_extract"];
 const MAX_OUTPUT = 40_000;
 const STATUS_KEY = "firefox";
 // Firefox caps host→extension messages at 1 MB, so uploads travel in chunks. A multiple of 3 bytes keeps base64 chunks concatenable.
@@ -643,7 +646,7 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     label: "Firefox Act",
     description:
       "Run one or more UI steps on a Firefox page in order (batch steps like fill→fill→click in one call). Target elements by snapshot `ref` or CSS `selector`. " +
-      "Actions: click, dblclick, hover, focus, fill (replace text), type (append keystrokes), press (use value, not key: Enter, Tab, Escape, Control+a; defaults to focused element; synthetic Backspace does not natively edit contenteditable), " +
+      "Actions: click, dblclick, hover, focus, blur (no scroll or synthetic change), fill (replace text), type (append keystrokes), press (use value, not key: Enter, Tab, Escape, Control+a; defaults to focused element; synthetic Backspace does not natively edit contenteditable), " +
       "select (<select>; value = option text/value), check, uncheck, submit (enclosing form), scroll (up|down|top|bottom|pixels; reuse the returned ref for the same list; atEnd is the current physical end), " +
       "wait (selector/text, gone:true, url, or a final anyOf of named alternatives). For search, fill then wait with scope, changed:true and named results/empty markers. Check matched before continuing. " +
       "upload (files: local paths, relative to the working directory; target a file input, its label, or a container holding one — hidden inputs work, " +
@@ -677,7 +680,7 @@ export default function firefoxExtension(pi: ExtensionAPI) {
       const revision = selection.revision;
       const { b, id } = requireTab(params.tabId);
       const waitBudget = validateSteps(params.steps);
-      checkWaitSupport(await tabCapabilities(b), params.steps);
+      checkActSupport(await tabCapabilities(b), params.steps);
       const steps = [];
       for (const step of params.steps) {
         if (step.action === "upload") {
@@ -744,6 +747,46 @@ export default function firefoxExtension(pi: ExtensionAPI) {
       const size = result.size === null ? `, ${result.bytesReceived} bytes received` : `, ${result.size} bytes`;
       const error = result.error === null ? "" : ` (${sanitizeText(result.error)})`;
       return text(`Download ${result.id} ${result.status}${localPath}${size}${error}`, { tabId: id, ...result });
+    },
+  });
+
+  pi.registerTool({
+    name: "firefox_save_image",
+    label: "Firefox Save Image",
+    description:
+      "Save the underlying JPEG, PNG, or WebP resource of a visible, loaded HTML <img> (up to 16 MiB) to a private temporary file without re-encoding or sending image bytes into LLM context. " +
+      "Supports data:, blob:, same-origin HTTP(S), and anonymous cross-origin CORS HTTP(S) in page context (no <canvas>; HTTP(S) may re-fetch in page context). " +
+      "Provide either ref or selector (frameSelector requires selector). Returns local path, size, mimeType, naturalWidth, naturalHeight and source.",
+    parameters: z.object({
+      tabId,
+      ref: z.number().int().min(1).optional().describe("Snapshot reference for the <img>"),
+      selector: z.string().min(1).max(1000).optional().describe("CSS selector for the <img>"),
+      frameSelector: z.string().min(1).max(1000).optional().describe("CSS selector of a same-origin iframe containing selector (not with ref)"),
+      timeoutMs: z.number().int().min(1000).max(300000).optional().describe("Maximum wait in milliseconds (default 30000)"),
+    }).strict(),
+    defaultInactive: true,
+    approval: "exec",
+    async execute(_id, params, signal) {
+      const revision = selection.revision;
+      const { b, id } = requireTab(params.tabId);
+      if ((params.ref === undefined) === !params.selector) throw new Error("save-image: provide either ref or selector");
+      if (params.ref !== undefined && params.frameSelector !== undefined) throw new Error("save-image: use frameSelector with selector, not ref");
+      checkSaveImageSupport(await tabCapabilities(b));
+      const timeoutMs = params.timeoutMs ?? 30_000;
+      const raw = await rpc<{
+        data: string;
+        size: number;
+        mimeType: string;
+        naturalWidth: number;
+        naturalHeight: number;
+        source: "http" | "blob" | "data";
+      }>(b, "saveImage", { tabId: id, ref: params.ref, selector: params.selector, frameSelector: params.frameSelector, timeoutMs }, signal, timeoutMs + 5000);
+      selection.setFromTool(id, revision);
+      const saved = await writeSavedImage(raw);
+      return text(
+        `Saved ${saved.mimeType} (${saved.naturalWidth}x${saved.naturalHeight}, ${saved.size} bytes, ${saved.source}): ${JSON.stringify(saved.path)}`,
+        { tabId: id, ...saved },
+      );
     },
   });
 

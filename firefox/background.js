@@ -27,13 +27,33 @@ browser.runtime.onConnect.addListener((connection) => {
 });
 const browserSession = typeof crypto.randomUUID === "function" ? crypto.randomUUID() : String(Date.now());
 const PAUSE_ERROR = "The user paused agent control in Firefox (OMP Browser Bridge popup or Alt+Shift+O). Ask them to resume it.";
+const SAVE_IMAGE_MAX_BYTES = 16 * 1024 * 1024;
+const SAVE_IMAGE_MAX_BASE64 = Math.ceil(SAVE_IMAGE_MAX_BYTES / 3) * 4;
 let hostConnected = false;
 let lastDisconnectError = null;
+let activeSaveImage = null; // { requestId, tabId, cancelled, cancelReason }
+let saveImageSequence = 0;
+
+function cancelActiveSaveImage(reason, byPause = false) {
+  if (!activeSaveImage) return;
+  activeSaveImage.cancelled = true;
+  if (!activeSaveImage.cancelReason) activeSaveImage.cancelReason = reason;
+  const { tabId, requestId } = activeSaveImage;
+  // Direct sendMessage (not sendTab): must still deliver abort while paused and must not re-inject content.js.
+  Promise.resolve(
+    browser.tabs.sendMessage(tabId, { op: "abortSaveImage", args: { requestId, paused: byPause, reason } }, { frameId: 0 }),
+  ).catch(() => {});
+}
+
+function setPausedState(next) {
+  paused = !!next;
+  if (paused) cancelActiveSaveImage(PAUSE_ERROR, true);
+}
 
 browser.storage.local.get({ allowEval: false, paused: false, groupTabs: true, showCursor: true }).then((res) => {
   showCursor = res.showCursor !== false;
   allowEval = !!res.allowEval;
-  paused = !!res.paused;
+  setPausedState(res.paused);
   groupTabs = res.groupTabs !== false;
   updateBadge();
   broadcastState();
@@ -46,7 +66,7 @@ browser.storage.onChanged.addListener((changes, area) => {
       broadcastState();
     }
     if ("paused" in changes) {
-      paused = !!changes.paused.newValue;
+      setPausedState(changes.paused.newValue);
       updateBadge();
       broadcastState();
     }
@@ -126,6 +146,8 @@ function summarizeMethod(method, params = {}) {
       const mode = params.fullPage ? "full page" : (params.selector || params.ref !== undefined) ? "element" : "viewport";
       return `screenshot (${mode})`;
     }
+    case "saveImage":
+      return "save image";
     case "tabs": {
       const act = params.action || "list";
       if (act === "open") return `open tab${params.url ? ` ${summarizeUrl(params.url)}` : ""}`;
@@ -155,7 +177,7 @@ function recordActivity(method, summary, ok, error) {
 
 browser.commands.onCommand.addListener((command) => {
   if (command === "toggle-pause") {
-    paused = !paused;
+    setPausedState(!paused);
     browser.storage.local.set({ paused }).catch(() => {});
     updateBadge();
     broadcastState();
@@ -254,7 +276,7 @@ browser.runtime.onMessage.addListener((msg, sender) => {
       case "handoffCurrentTab":
         return handoffCurrentTab(msg.sessionKey, msg.tabId);
       case "setPaused":
-        paused = typeof msg.paused === "boolean" ? msg.paused : !paused;
+        setPausedState(typeof msg.paused === "boolean" ? msg.paused : !paused);
         await browser.storage.local.set({ paused });
         updateBadge();
         broadcastState();
@@ -321,6 +343,7 @@ function connect() {
       lastDisconnectError = err;
       clients = 0;
       sessions = null;
+      cancelActiveSaveImage("Host process disconnected");
       for (const pending of pendingHandoffs.values()) pending.resolve(false);
       updateBadge();
       broadcastState();
@@ -495,8 +518,10 @@ function isNavigatingAction(step) {
 // Sends an operation to the tab's content script via tabs.sendMessage.
 // Optimistically attempts tabs.sendMessage first (sub-millisecond when content.js is already running),
 // only falling back to tabs.executeScript if the receiving end is not yet connected.
-async function sendTab(tabId, op, args, timeoutMs = 15000) {
+async function sendTab(tabId, op, args, timeoutMs = 15000, shouldAbort) {
   const send = () => {
+    const abortReason = shouldAbort?.();
+    if (abortReason) throw new Error(abortReason);
     // Injection may have yielded to Pause. Cleanup must still restore the user's scroll position.
     if (paused && op !== "restoreCrop") throw new Error(PAUSE_ERROR);
     return browser.tabs.sendMessage(tabId, { op, args, showCursor: op === "act" && showCursor }, { frameId: 0 });
@@ -880,6 +905,7 @@ const methods = {
       version: VERSION, paused, browserSession, userAgent: navigator.userAgent,
       exactWait: true, waitAnyOf: true, scopedWait: true, scrollMetrics: true,
       extractAttributes: true, extractProperties: true, imageWait: true, screenshotMetadata: true,
+      blur: true, saveImage: true,
       tabHandoff: sessions !== null,
     };
   },
@@ -986,6 +1012,53 @@ const methods = {
       const target = await sendTab(tabId, "clickDownload", { ref, selector, frameSelector, expectedUrl, deadlineAt }, timeoutMs);
       return { ...target, incognito, cookieStoreId };
     });
+  },
+
+  async saveImage(params) {
+    checkKeys(params, ["tabId", "ref", "selector", "frameSelector", "timeoutMs"], "saveImage");
+    const { tabId, ref, selector, frameSelector, timeoutMs = 30000 } = params;
+    if (!Number.isInteger(tabId)) throw new Error("saveImage needs a tabId");
+    if ((ref === undefined) === !selector) throw new Error("saveImage needs either ref or selector");
+    if (ref !== undefined && (!Number.isSafeInteger(ref) || ref < 1)) throw new Error("saveImage: invalid ref");
+    if (selector !== undefined && (typeof selector !== "string" || !selector.trim())) throw new Error("saveImage: invalid selector");
+    if (frameSelector !== undefined) {
+      if (ref !== undefined) throw new Error("saveImage: use frameSelector with selector, not ref");
+      if (typeof frameSelector !== "string" || !frameSelector.trim()) throw new Error("saveImage: invalid frameSelector");
+    }
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 300000) {
+      throw new Error("saveImage timeoutMs must be between 1000 and 300000");
+    }
+    if (paused) throw new Error(PAUSE_ERROR);
+    if (activeSaveImage) throw new Error("Another save-image operation is already in progress");
+
+    const requestId = `${browserSession}:img:${++saveImageSequence}`;
+    const opState = { requestId, tabId, cancelled: false, cancelReason: null };
+    activeSaveImage = opState;
+    const deadlineAt = Date.now() + timeoutMs;
+    let completed = false;
+    try {
+      const res = await sendTab(
+        tabId,
+        "saveImage",
+        { ref, selector, frameSelector, requestId, deadlineAt },
+        timeoutMs + 2000,
+        () => (opState.cancelled ? (opState.cancelReason || PAUSE_ERROR) : null),
+      );
+      if (opState.cancelled) throw new Error(opState.cancelReason || PAUSE_ERROR);
+      if (paused) throw new Error(PAUSE_ERROR);
+      if (!res || typeof res.data !== "string" || typeof res.size !== "number" || res.size > SAVE_IMAGE_MAX_BYTES || res.data.length > SAVE_IMAGE_MAX_BASE64) {
+        throw new Error("Image exceeds the 16 MiB size limit");
+      }
+      completed = true;
+      return res;
+    } finally {
+      if (!completed && !opState.cancelled) {
+        Promise.resolve(
+          browser.tabs.sendMessage(tabId, { op: "abortSaveImage", args: { requestId, reason: "save-image aborted" } }, { frameId: 0 }),
+        ).catch(() => {});
+      }
+      if (activeSaveImage === opState) activeSaveImage = null;
+    }
   },
 
   async eval({ tabId, code, args = [], frameSelector, timeoutMs = 15000 }) {

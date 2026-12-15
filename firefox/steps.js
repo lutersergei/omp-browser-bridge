@@ -7,7 +7,7 @@ export const extractProperties = /** @type {[string, ...string[]]} */ ([
 ]);
 const waitOptions = ["action", "timeoutMs", "anyOf", "scope", "changed", "loadingSelector", "frameSelector"];
 const stepFields = {
-  click: target, dblclick: target, hover: target, focus: target,
+  click: target, dblclick: target, hover: target, focus: target, blur: target,
   fill: input, type: input, press: input, select: input,
   check: target, uncheck: target, submit: target, scroll: input,
   wait: [...condition, "timeoutMs", "anyOf", "scope", "changed", "loadingSelector"],

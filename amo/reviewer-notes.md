@@ -1,8 +1,8 @@
 # Reviewer Notes for OMP Browser Bridge
 
-**Add-on ID**: `omp-firefox-bridge@omairahmed`  
-**Version**: `0.2.0`  
-**Source Repository**: https://github.com/ofa1/omp-browser-bridge (MIT License)
+**Add-on ID**: `omp-zen-bridge@lutersergei`  
+**Version**: `0.3.6`  
+**Source Repository**: https://github.com/lutersergei/omp-browser-bridge (MIT License)
 
 Thank you for reviewing **OMP Browser Bridge**! This document explains the purpose of the extension, the necessity of requested permissions, our execution architecture and message-based content script design, sender validation, and step-by-step instructions to test the add-on with its companion local native messaging host.
 
@@ -28,18 +28,19 @@ All communication is strictly local between the user's terminal and their local 
 | `tabs` | Needed to inspect tab metadata (IDs, URLs, titles, loading status), open agent-controlled tabs when browsing sessions start, activate tabs, close tabs, capture viewport images via `browser.tabs.captureTab`, and inject content scripts. |
 | `tabGroups` | Used to organize all agent-created tabs into a visible, purple "omp" tab group. This gives the user clear visual transparency into agent activity and allows them to monitor or close agent tabs at any time. |
 | `<all_urls>` | The add-on is a general-purpose local development assistant. Developers direct the agent to test and inspect arbitrary local servers (`http://localhost:*`), staging environments, and documentation sites. The extension must be able to inject its interaction script into URLs the user instructs the agent to visit. Privileged internal Firefox pages (`about:*` and `addons.mozilla.org`) are never scripted and are explicitly rejected. |
-| `storage` | Used exclusively via `browser.storage.local` to persist the user's explicit opt-in preference for the "Allow page JavaScript" toggle (`allowEval: true/false`) across browser sessions. No user data, history, or tokens are ever stored. |
+| `storage` | Used exclusively via `browser.storage.local` to persist user popup switches (`allowEval`, `paused`, `groupTabs`, `showCursor`) across browser sessions. No browsing history or tokens are ever stored. |
+| `downloads` | Used by `firefox_download` to observe browser downloads triggered by clicking a page download link and confirm completion (`status`, local path, and file size) without guessing by timing alone. |
 
 ---
 
 ### 3. Execution Architecture, Messaging, and Opt-In `eval`
 
 #### Message-Based Operation (No Code Strings for Standard Tools)
-In previous prototypes, commands were evaluated via string expressions. In this release, **all standard operations (`snapshot`, `act`, `rectOf`, `pageRect`, `check`) use file injection and structured message passing**:
-1. The background script ensures the bundled static script `/content.js` is loaded into the tab via `browser.tabs.executeScript(tabId, { file: "/content.js", frameId: 0 })`.
+In previous prototypes, commands were evaluated via string expressions. In this release, **all standard operations (`snapshot`, `extract`, `act`, `prepareCrop`, `pageRect`, `check`, `clickDownload`, `saveImage`) use file injection and structured message passing**:
+1. The background script ensures the bundled static script `/content.js` (and `/extract.js` on demand) is loaded into the tab via `browser.tabs.executeScript(tabId, { file: "/content.js", frameId: 0 })`.
 2. It sends structured JSON payloads via `browser.tabs.sendMessage(tabId, { op, args }, { frameId: 0 })`.
-3. In `content.js`, `browser.runtime.onMessage` handles the operation directly within the unprivileged content sandbox and replies with a serialized result.
-4. **No dynamic code strings are evaluated for navigation, snapshots, interaction steps, or element coordinate calculations.**
+3. In `content.js`, `browser.runtime.onMessage` handles the operation directly within the unprivileged content sandbox and replies with a serialized result. `saveImage` verifies a visible loaded HTML `<img>`, reads `data:` locally or reads `blob:` / HTTP(S) strictly through page-context `content.fetch()` (never privileged extension `fetch`, with `redirect: "error"`, `referrerPolicy: "no-referrer"`, anonymous CORS without cookies for cross-origin, 16 MiB streaming cap, binary signature check, and `AbortController` cancellation on Pause).
+4. **No dynamic code strings are evaluated for navigation, snapshots, extractions, interaction steps, image saves, or element coordinate calculations.**
 
 #### Opt-In `firefox_eval` (`tabs.executeScript({ code })`)
 The single place where dynamic code execution is used is the `firefox_eval` developer tool:

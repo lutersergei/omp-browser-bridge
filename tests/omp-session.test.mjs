@@ -31,6 +31,7 @@ function profile(browserSession, tabs, content = () => "Page text") {
       if (method === "act") return this.act(params);
       if (method === "extract") return this.extract(params);
       if (method === "screenshot") return this.screenshot(params);
+      if (method === "saveImage") return this.saveImage(params);
       if (method === "snapshot") {
         const t = tabs.find(t => t.id === params.tabId);
         const body = content(t);
@@ -270,5 +271,52 @@ pluginTest("OMP tools reject image waits and property extraction before RPC on a
     run("extract", { tabId: 7, kind: "items", selector: "#img", fields: { nw: { prop: "naturalWidth" } } }),
     /Update the Firefox add-on to extract element properties/,
   );
+  await assert.rejects(
+    run("act", { tabId: 7, steps: [{ action: "blur", selector: "#zoom" }] }),
+    /Update the Firefox add-on to use blur/,
+  );
+  await assert.rejects(
+    run("save_image", { tabId: 7, selector: "#imgPage" }),
+    /Update the Firefox add-on to use save-image/,
+  );
   assert.deepEqual(old.calls, []);
+});
+
+pluginTest("firefox_save_image writes verified bytes to a private temp file without embedding image content in LLM output", async t => {
+  const current = profile("current", [tab(7, "Archive Viewer")]);
+  current.capabilities = { saveImage: true };
+  const { run } = await openPlugin(t, current);
+  await run("tabs");
+
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]);
+  current.saveImage = () => ({
+    data: pngBytes.toString("base64"),
+    size: pngBytes.length,
+    mimeType: "image/png",
+    naturalWidth: 3617,
+    naturalHeight: 2985,
+    source: "http",
+  });
+  const res = await run("save_image", { tabId: 7, selector: "#imgPage" });
+  const savedPath = res.details.path;
+  t.after(() => fs.rm(path.dirname(savedPath), { recursive: true, force: true }));
+
+  assert.equal(res.content.length, 1);
+  assert.equal(res.content[0].type, "text");
+  assert.match(output(res), /Saved image\/png \(3617x2985, 12 bytes, http\)/);
+  assert.equal(res.details.status, "complete");
+  assert.equal(res.details.mimeType, "image/png");
+  assert.deepEqual(await fs.readFile(savedPath), pngBytes);
+  assert.equal((await fs.stat(savedPath)).mode & 0o777, 0o600);
+
+  // Mismatched binary signature is rejected before writing.
+  current.saveImage = () => ({
+    data: Buffer.from("not-a-png").toString("base64"),
+    size: 9,
+    mimeType: "image/png",
+    naturalWidth: 10,
+    naturalHeight: 10,
+    source: "http",
+  });
+  await assert.rejects(run("save_image", { tabId: 7, selector: "#imgPage" }), /do not match the declared MIME type/);
 });

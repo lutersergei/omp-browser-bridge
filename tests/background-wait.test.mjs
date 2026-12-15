@@ -295,3 +295,44 @@ test("screenshot reports actual format, quality, scale and element clipping meta
   assert.equal(vp.ok, true);
   assert.deepEqual(vp.result, { dataUrl: "data:image/png;base64,OK", rect: null, format: "png", scale: 1 });
 });
+
+test("saveImage enforces global concurrency, cancels on Pause and stays cancelled across Pause->Resume", async () => {
+  const aborts = [];
+  let resolveFetch;
+  const { call, pause } = await extension("https://archive.test/", async (_tabId, { op, args }) => {
+    if (op === "abortSaveImage") {
+      aborts.push(args);
+      return { ok: true, v: true };
+    }
+    if (op === "saveImage") {
+      return await new Promise(resolve => { resolveFetch = resolve; });
+    }
+    return { ok: true, v: true };
+  });
+
+  // Preflight validation rejects ref + frameSelector and ping advertises blur + saveImage.
+  const bad = await call("saveImage", { ref: 1, frameSelector: "#f" });
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /frameSelector with selector, not ref/);
+  const ping = await call("ping", {});
+  assert.equal(ping.result.blur, true);
+  assert.equal(ping.result.saveImage, true);
+
+  // Start saveImage, verify second concurrent call fails with busy, then Pause -> Resume before late resolve.
+  const first = call("saveImage", { selector: "#imgPage", timeoutMs: 5000 });
+  await new Promise(r => setImmediate(r));
+  const second = await call("saveImage", { selector: "#imgPage", timeoutMs: 5000 });
+  assert.equal(second.ok, false);
+  assert.match(second.error, /already in progress/);
+
+  pause(); // Pause -> cancels active saveImage and dispatches abortSaveImage
+  pause(); // Immediate Resume -> must NOT resurrect the cancelled operation
+  assert.equal(aborts.length, 1);
+  assert.equal(aborts[0].paused, true);
+
+  // Even if content.js resolves late with valid bytes after Resume, background must reject it.
+  resolveFetch({ ok: true, v: { data: "iVBORw0KGgo=", size: 8, mimeType: "image/png", naturalWidth: 10, naturalHeight: 10, source: "http" } });
+  const outcome = await first;
+  assert.equal(outcome.ok, false);
+  assert.match(outcome.error, /paused/i);
+});

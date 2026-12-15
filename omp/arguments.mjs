@@ -6,6 +6,7 @@ const fields = {
   snapshot,
   act: ["steps", "diff", "timeoutMs"],
   download: [...target, "expectedUrl", "timeoutMs"],
+  saveImage: [...target, "timeoutMs"],
   screenshot: [...target, "fullPage", "format", "quality", "scale"],
   navigate: ["url", "action", "timeoutMs"],
   eval: ["code", "args", "frameSelector", "timeoutMs"],
@@ -15,7 +16,7 @@ function waitConditions(step) {
   return Array.isArray(step.anyOf) ? [step, ...step.anyOf] : [step];
 }
 
-export function checkWaitSupport(info, steps) {
+export function checkActSupport(info, steps) {
   if (!info?.scopedWait && steps.some(s => s.scope !== undefined)) {
     throw new Error("Update the Firefox add-on to use scoped waits before running this batch");
   }
@@ -25,6 +26,17 @@ export function checkWaitSupport(info, steps) {
   }
   if (!info?.imageWait && steps.some(s => waitConditions(s).some(c => c.image !== undefined || c.previousSrc !== undefined))) {
     throw new Error("Update the Firefox add-on to wait for decoded images");
+  }
+  if (!info?.blur && steps.some(s => s.action === "blur")) {
+    throw new Error("Update the Firefox add-on to use blur");
+  }
+}
+
+export const checkWaitSupport = checkActSupport;
+
+export function checkSaveImageSupport(info) {
+  if (!info?.saveImage) {
+    throw new Error("Update the Firefox add-on to use save-image");
   }
 }
 
@@ -40,6 +52,7 @@ export function checkAttributeSupport(info, fields) {
 }
 
 export function validateOptions(command, options) {
+  if (command === "save-image") command = "saveImage";
   if (command === "extract") {
     const table = options?.kind === "table";
     checkKeys(options, [...extract, table ? "tableIndex" : "fields"], command);
@@ -68,6 +81,20 @@ export function validateOptions(command, options) {
   if (command === "act") {
     if (options.diff !== undefined && typeof options.diff !== "boolean") checkKeys(options.diff, snapshot, "act.diff");
     return validateSteps(options.steps, options.timeoutMs);
+  }
+  if (command === "saveImage") {
+    const { ref, selector, frameSelector, timeoutMs } = options;
+    if ((ref === undefined) === !selector) throw new Error("save-image: provide either ref or selector");
+    if (ref !== undefined && (!Number.isSafeInteger(ref) || ref < 1)) throw new Error("save-image: invalid ref");
+    if (selector !== undefined && (typeof selector !== "string" || !selector.trim())) throw new Error("save-image: invalid selector");
+    if (frameSelector !== undefined) {
+      if (ref !== undefined) throw new Error("save-image: use frameSelector with selector, not ref");
+      if (typeof frameSelector !== "string" || !frameSelector.trim()) throw new Error("save-image: invalid frameSelector");
+    }
+    if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 300000)) {
+      throw new Error("save-image: timeoutMs must be between 1000 and 300000");
+    }
+    return;
   }
   validateTimeout(options.timeoutMs, command, 5000);
 }

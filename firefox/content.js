@@ -559,16 +559,31 @@
     ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Delete: 46,
   };
 
-  function keyInit(key, mods) {
+  function keyInit(key, mods, type = "keydown") {
     let code = key;
     if (key.length === 1) code = /[a-z]/i.test(key) ? `Key${key.toUpperCase()}` : /\d/.test(key) ? `Digit${key}` : "";
-    // Legacy keyCode/which: many libraries (Select2, jQuery UI, Bootstrap) only read these.
-    const keyCode = KEY_CODES[key] ?? (key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0);
+    // Legacy keyCode/which/charCode: Firefox preserves synthetic KeyboardEvent fields as passed.
+    let keyCode;
+    let charCode = 0;
+    if (type === "keypress") {
+      if (key === "Enter") {
+        keyCode = 13;
+        charCode = 13;
+      } else if (key.length === 1) {
+        charCode = key.charCodeAt(0);
+        keyCode = charCode;
+      } else {
+        keyCode = KEY_CODES[key] ?? 0;
+      }
+    } else {
+      keyCode = KEY_CODES[key] ?? (key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0);
+    }
     return {
       key,
       code,
       keyCode,
       which: keyCode,
+      charCode,
       bubbles: true,
       cancelable: true,
       composed: true,
@@ -592,13 +607,12 @@
     el.focus();
     const KeyboardEventCtor = eventCtor(el, "KeyboardEvent");
     const EventCtor = eventCtor(el, "Event");
+    const mods = new Set();
     for (const ch of text) {
-      const init = keyInit(ch, new Set());
-      if (el.dispatchEvent(new KeyboardEventCtor("keydown", init))) {
-        el.dispatchEvent(new KeyboardEventCtor("keypress", init));
-        insertChar(el, ch);
-      }
-      el.dispatchEvent(new KeyboardEventCtor("keyup", init));
+      let proceed = el.dispatchEvent(new KeyboardEventCtor("keydown", keyInit(ch, mods, "keydown")));
+      if (proceed) proceed = el.dispatchEvent(new KeyboardEventCtor("keypress", keyInit(ch, mods, "keypress")));
+      if (proceed) insertChar(el, ch);
+      el.dispatchEvent(new KeyboardEventCtor("keyup", keyInit(ch, mods, "keyup")));
     }
     if (!el.isContentEditable) el.dispatchEvent(new EventCtor("change", { bubbles: true }));
   }
@@ -646,16 +660,22 @@
       key = "ArrowRight";
     }
 
-    const init = keyInit(key, mods);
-    if (codeOverride) init.code = codeOverride;
+    const makeInit = (type) => {
+      const init = keyInit(key, mods, type);
+      if (codeOverride) init.code = codeOverride;
+      return init;
+    };
 
     const KeyboardEventCtor = eventCtor(el, "KeyboardEvent");
-    const proceed = el.dispatchEvent(new KeyboardEventCtor("keydown", init));
-    if (proceed && key.length === 1) el.dispatchEvent(new KeyboardEventCtor("keypress", init));
+    const downInit = makeInit("keydown");
+    let proceed = el.dispatchEvent(new KeyboardEventCtor("keydown", downInit));
+    if (proceed && (key.length === 1 || key === "Enter")) {
+      proceed = el.dispatchEvent(new KeyboardEventCtor("keypress", makeInit("keypress")));
+    }
     if (proceed) {
       if (key === "Enter") {
-        if (el.localName === "input" && el.form) el.form.requestSubmit();
-        else if (["a", "button", "summary"].includes(el.localName) || roleOf(el) === "button") el.click();
+        if (alive(el) && el.localName === "input" && el.form) el.form.requestSubmit();
+        else if (alive(el) && (["a", "button", "summary"].includes(el.localName) || roleOf(el) === "button")) el.click();
       } else if (key === " ") {
         if (
           ["button", "summary"].includes(el.localName) ||
@@ -663,22 +683,22 @@
           ["button", "checkbox", "radio", "switch"].includes(roleOf(el))
         ) {
           el.click();
-        } else if ((el.isContentEditable || "value" in el) && !init.ctrlKey && !init.metaKey) {
+        } else if ((el.isContentEditable || "value" in el) && !downInit.ctrlKey && !downInit.metaKey) {
           insertChar(el, " ");
         }
       } else if (key === "Tab") {
         const doc = el.ownerDocument || document;
         const list = focusables(doc);
         const i = list.indexOf(el);
-        list[(i + (init.shiftKey ? -1 : 1) + list.length) % list.length]?.focus();
+        list[(i + (downInit.shiftKey ? -1 : 1) + list.length) % list.length]?.focus();
       } else if (key === "Backspace" && "value" in el && !el.isContentEditable) {
         el.value = String(el.value).slice(0, -1);
         input(el, "deleteContentBackward", null);
-      } else if (key.length === 1 && !init.ctrlKey && !init.metaKey) {
+      } else if (key.length === 1 && !downInit.ctrlKey && !downInit.metaKey) {
         insertChar(el, key);
       }
     }
-    el.dispatchEvent(new KeyboardEventCtor("keyup", init));
+    el.dispatchEvent(new KeyboardEventCtor("keyup", makeInit("keyup")));
   }
 
   function select(el, value) {
@@ -963,6 +983,29 @@
     cursor.timer = setTimeout(removeCursor, 2500);
   }
 
+  function blurElement(el) {
+    const doc = el.ownerDocument || document;
+    const wasActive = doc.activeElement === el;
+    let fired = false;
+    const onBlur = () => { fired = true; };
+    if (wasActive && typeof el.addEventListener === "function") {
+      el.addEventListener("blur", onBlur, { once: true });
+    }
+    try {
+      el.blur?.();
+    } finally {
+      if (wasActive && typeof el.removeEventListener === "function") {
+        el.removeEventListener("blur", onBlur);
+      }
+    }
+    // Firefox suppresses native blur/focusout in background tabs even when activeElement changes.
+    if (wasActive && !fired && typeof el.dispatchEvent === "function") {
+      const FocusEventCtor = eventCtor(el, "FocusEvent") || eventCtor(el, "Event");
+      el.dispatchEvent(new FocusEventCtor("blur", { bubbles: false, composed: true }));
+      el.dispatchEvent(new FocusEventCtor("focusout", { bubbles: true, composed: true }));
+    }
+  }
+
   function act(step, showCursor) {
     const { action } = step;
     const el = resolve(step);
@@ -973,9 +1016,9 @@
       return scroll(target, step.value, nested);
     }
     if (!el && action !== "press") throw new Error(`${action} needs ref or selector`);
-    if (el) el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    if (el && action !== "blur") el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     const desc = el ? describe(el) : "";
-    if (showCursor && el && action !== "upload") pointAt(el, action);
+    if (showCursor && el && action !== "upload" && action !== "blur") pointAt(el, action);
     let note = "";
     switch (action) {
       case "click":
@@ -989,6 +1032,9 @@
         break;
       case "focus":
         el.focus();
+        break;
+      case "blur":
+        blurElement(el);
         break;
       case "fill":
         fill(el, String(step.value ?? ""));
@@ -1520,11 +1566,271 @@
     return text === undefined ? null : JSON.parse(text);
   }
 
+  const SAVE_IMAGE_MAX_BYTES = 16 * 1024 * 1024;
+  const SAVE_IMAGE_MAX_BASE64 = Math.ceil(SAVE_IMAGE_MAX_BYTES / 3) * 4;
+  const SAVE_IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/webp"]);
+  let activeSaveImage = null; // { requestId, controller, abortedByPause, cancelReason }
+
+  function normalizeImageMime(raw) {
+    if (typeof raw !== "string") return "";
+    const mime = raw.split(";")[0].trim().toLowerCase();
+    return mime === "image/jpg" ? "image/jpeg" : mime;
+  }
+
+  function detectImageMime(bytes) {
+    if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+    if (
+      bytes.length >= 8 &&
+      bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+      bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a
+    ) return "image/png";
+    if (
+      bytes.length >= 12 &&
+      bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+      bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+    ) return "image/webp";
+    return null;
+  }
+
+  function assertReadyImage(el) {
+    if (!el || !alive(el)) throw new Error("Target image is missing or detached");
+    if (!(visible(el) || contentsVisibility(el) === true)) throw new Error("Target image is hidden");
+    if (el.localName !== "img" || (el.namespaceURI && el.namespaceURI !== "http://www.w3.org/1999/xhtml")) {
+      throw new Error(`Target element is not an HTML <img> (got ${el.localName || "node"})`);
+    }
+    if (!el.complete) throw new Error('Target image is still loading; wait for image: "decoded" first');
+    if (!(el.naturalWidth > 0 && el.naturalHeight > 0)) {
+      throw new Error("Target image has no intrinsic dimensions (broken or empty)");
+    }
+    const currentSrc = typeof el.currentSrc === "string" ? el.currentSrc : "";
+    if (!currentSrc) throw new Error("Target image has no currentSrc");
+    return { currentSrc, naturalWidth: el.naturalWidth, naturalHeight: el.naturalHeight };
+  }
+
+  async function readResponseBytesBounded(response, signal) {
+    const contentLengthHeader = response.headers?.get?.("content-length");
+    if (contentLengthHeader !== null && contentLengthHeader !== undefined && contentLengthHeader !== "") {
+      const declared = Number(contentLengthHeader);
+      if (Number.isFinite(declared) && declared > SAVE_IMAGE_MAX_BYTES) {
+        throw new Error("Image exceeds the 16 MiB size limit");
+      }
+    }
+    if (!response.body || typeof response.body.getReader !== "function") {
+      throw new Error("Streaming response body is unavailable for image capture");
+    }
+    const reader = response.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        if (signal.aborted) {
+          await reader.cancel().catch(() => {});
+          throw signal.reason || new Error("save-image was cancelled");
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || !value.byteLength) continue;
+        const part = value instanceof Uint8Array ? value : new Uint8Array(value);
+        total += part.byteLength;
+        if (total > SAVE_IMAGE_MAX_BYTES) {
+          await reader.cancel().catch(() => {});
+          throw new Error("Image exceeds the 16 MiB size limit");
+        }
+        chunks.push(part);
+      }
+    } finally {
+      try {
+        reader.releaseLock?.();
+      } catch {}
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const part of chunks) {
+      out.set(part, offset);
+      offset += part.byteLength;
+    }
+    return out;
+  }
+
+  async function saveImage({ ref, selector, frameSelector, requestId, deadlineAt } = {}) {
+    if (ref !== undefined && frameSelector !== undefined) {
+      throw new Error("save-image: use frameSelector with selector, not ref");
+    }
+    if (activeSaveImage) {
+      throw new Error("Another save-image operation is already in progress");
+    }
+    const el = resolve({ ref, selector, frameSelector });
+    if (!el) throw new Error("save-image needs ref or selector");
+    const initial = assertReadyImage(el);
+    const { currentSrc } = initial;
+
+    const controller = new AbortController();
+    const state = { requestId, controller, abortedByPause: false, cancelReason: null };
+    activeSaveImage = state;
+    const remainingMs = Number.isFinite(deadlineAt) ? Math.max(1, deadlineAt - Date.now()) : 30_000;
+    const timer = setTimeout(() => {
+      if (!controller.signal.aborted) {
+        state.cancelReason = "save-image timed out";
+        controller.abort(new Error(state.cancelReason));
+      }
+    }, remainingMs);
+
+    try {
+      let bytes;
+      let declaredMime = "";
+      let source;
+
+      if (currentSrc.startsWith("data:")) {
+        source = "data";
+        const comma = currentSrc.indexOf(",");
+        if (comma < 0) throw new Error("Invalid data URL");
+        const metaParts = currentSrc.slice(5, comma).split(";").map((p) => p.trim().toLowerCase()).filter(Boolean);
+        if (!metaParts.includes("base64")) {
+          throw new Error("Only base64-encoded raster data URLs are supported");
+        }
+        declaredMime = normalizeImageMime(metaParts[0] === "base64" ? "" : metaParts[0]);
+        if (!SAVE_IMAGE_MIMES.has(declaredMime)) {
+          throw new Error("Image data URL is not a supported JPEG, PNG, or WebP image");
+        }
+        const b64 = currentSrc.slice(comma + 1).replace(/\s+/g, "");
+        if (!b64) throw new Error("Empty image data URL");
+        if (b64.length > SAVE_IMAGE_MAX_BASE64) {
+          throw new Error("Image exceeds the 16 MiB size limit");
+        }
+        try {
+          bytes = Uint8Array.fromBase64(b64);
+        } catch {
+          throw new Error("Invalid base64 image data");
+        }
+        if (bytes.byteLength > SAVE_IMAGE_MAX_BYTES) {
+          throw new Error("Image exceeds the 16 MiB size limit");
+        }
+      } else {
+        let parsed;
+        try {
+          parsed = new URL(currentSrc);
+        } catch {
+          throw new Error("Image has an invalid currentSrc URL");
+        }
+        if (parsed.protocol !== "blob:" && parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          throw new Error(`Unsupported image URL scheme: ${parsed.protocol}`);
+        }
+        const doc = el.ownerDocument || document;
+        const docOrigin = doc.location?.origin || location.origin;
+        const topOrigin = window.location?.origin || location.origin;
+        if (!docOrigin || docOrigin === "null" || (doc !== document && docOrigin !== topOrigin)) {
+          throw new Error("Cannot save image from an opaque or mismatched document origin");
+        }
+        // Strictly require page-context content.fetch; never fall back to privileged extension fetch.
+        const pageFetch = typeof content !== "undefined" && typeof content?.fetch === "function"
+          ? content.fetch.bind(content)
+          : null;
+        if (!pageFetch) {
+          throw new Error("Page-context fetch (content.fetch) is unavailable");
+        }
+        let response;
+        if (parsed.protocol === "blob:") {
+          source = "blob";
+          try {
+            response = await pageFetch(currentSrc, { signal: controller.signal });
+          } catch (e) {
+            if (controller.signal.aborted) throw new Error(state.cancelReason || "save-image was cancelled");
+            throw new Error("Blob image URL is revoked or inaccessible");
+          }
+        } else {
+          if (parsed.username || parsed.password) {
+            throw new Error("Refusing to fetch image URL with embedded credentials");
+          }
+          source = "http";
+          const sameOrigin = parsed.origin === docOrigin;
+          try {
+            response = await pageFetch(parsed.href, {
+              mode: sameOrigin ? "same-origin" : "cors",
+              credentials: sameOrigin ? "same-origin" : "omit",
+              redirect: "error",
+              cache: "default",
+              referrerPolicy: "no-referrer",
+              signal: controller.signal,
+            });
+          } catch {
+            if (controller.signal.aborted) throw new Error(state.cancelReason || "save-image was cancelled");
+            throw new Error(
+              sameOrigin
+                ? "Failed to read same-origin image resource (redirect, network, or policy error)"
+                : "Cross-origin image cannot be read without CORS (or blocked by redirect/network); use screenshot or download",
+            );
+          }
+        }
+        if (!response || !response.ok) {
+          throw new Error(`Image request failed with HTTP ${response?.status ?? "error"}`);
+        }
+        declaredMime = normalizeImageMime(response.headers?.get?.("content-type") || "");
+        try {
+          bytes = await readResponseBytesBounded(response, controller.signal);
+        } catch (e) {
+          if (controller.signal.aborted) throw new Error(state.cancelReason || "save-image was cancelled");
+          throw e;
+        }
+      }
+
+      if (controller.signal.aborted) {
+        throw new Error(state.cancelReason || "save-image was cancelled");
+      }
+
+      const detectedMime = detectImageMime(bytes);
+      if (!detectedMime) {
+        throw new Error("Image data is not a supported JPEG, PNG, or WebP image");
+      }
+      if (declaredMime && declaredMime !== "application/octet-stream" && declaredMime !== detectedMime) {
+        throw new Error(`Image MIME type (${declaredMime}) does not match its binary signature (${detectedMime})`);
+      }
+
+      // Re-verify the target did not swap slides or detach while reading.
+      const finalCheck = assertReadyImage(el);
+      if (finalCheck.currentSrc !== currentSrc) {
+        throw new Error("Target image changed while saving; retry after waiting for the new frame");
+      }
+
+      if (controller.signal.aborted) {
+        throw new Error(state.cancelReason || "save-image was cancelled");
+      }
+
+      const data = bytes.toBase64();
+      if (data.length > SAVE_IMAGE_MAX_BASE64) {
+        throw new Error("Image exceeds the 16 MiB size limit");
+      }
+      return {
+        data,
+        size: bytes.byteLength,
+        mimeType: detectedMime,
+        naturalWidth: finalCheck.naturalWidth,
+        naturalHeight: finalCheck.naturalHeight,
+        source,
+      };
+    } finally {
+      clearTimeout(timer);
+      if (activeSaveImage === state) activeSaveImage = null;
+    }
+  }
+
   browser.runtime.onMessage.addListener((msg, sender) => {
     if (sender.id !== browser.runtime.id) return;
     if (!msg || typeof msg.op !== "string") return;
     return (async () => {
       try {
+        if (msg.op === "saveImage") {
+          // Return flat primitive payload directly to avoid extra JSON.stringify/parse copies on large base64 strings.
+          const v = await saveImage(msg.args);
+          return { ok: true, v };
+        }
+        if (msg.op === "abortSaveImage") {
+          if (activeSaveImage && activeSaveImage.requestId === msg.args?.requestId) {
+            activeSaveImage.abortedByPause = !!msg.args?.paused;
+            activeSaveImage.cancelReason = msg.args?.reason || "save-image aborted";
+            activeSaveImage.controller.abort(new Error(activeSaveImage.cancelReason));
+          }
+          return { ok: true, v: true };
+        }
         let result;
         switch (msg.op) {
           case "extract":

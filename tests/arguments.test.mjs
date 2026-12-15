@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { checkAttributeSupport, checkTableResult, checkWaitSupport, validateOptions } from "../omp/arguments.mjs";
+import { checkActSupport, checkAttributeSupport, checkSaveImageSupport, checkTableResult, checkWaitSupport, validateOptions } from "../omp/arguments.mjs";
 
 test("misspelled keys report the failing command or nested step and the supported keys", () => {
   const click = { action: "click", selector: "button" };
@@ -107,6 +107,31 @@ test("image waits validate options, combinations and add-on support before any a
     action: "wait", anyOf: [{ name: "err", selector: ".err" }, { name: "ready", selector: "#img", image: "decoded" }],
   }]), /Update.*decoded images/);
   assert.doesNotThrow(() => checkWaitSupport({ waitAnyOf: true, imageWait: true }, [click, decoded]));
+});
+
+test("blur and save-image validate arguments and add-on capabilities before RPC", () => {
+  assert.equal(checkActSupport, checkWaitSupport);
+  validateOptions("act", { steps: [{ action: "fill", selector: "#zoom", value: "70" }, { action: "blur", selector: "#zoom" }] });
+  assert.throws(() => validateOptions("act", { steps: [{ action: "blur", selector: "#zoom", value: "x" }] }), /unknown field "value"/);
+  assert.throws(() => validateOptions("act", { steps: [{ action: "blur" }] }), /blur needs ref or selector/);
+  assert.throws(() => checkActSupport({}, [{ action: "blur", selector: "#zoom" }]), /Update.*blur/);
+  assert.doesNotThrow(() => checkActSupport({ blur: true }, [{ action: "blur", selector: "#zoom" }]));
+
+  validateOptions("save-image", { selector: "#imgPage" });
+  validateOptions("save-image", { selector: "#imgPage", frameSelector: "#viewer", timeoutMs: 15_000 });
+  validateOptions("save-image", { ref: 3, timeoutMs: 1000 });
+  for (const [opts, expected] of [
+    [{}, /provide either ref or selector/],
+    [{ ref: 1, selector: "#img" }, /provide either ref or selector/],
+    [{ ref: 1, frameSelector: "#f" }, /frameSelector with selector, not ref/],
+    [{ ref: 0 }, /invalid ref/],
+    [{ selector: "  " }, /invalid selector/],
+    [{ selector: "#img", timeoutMs: 500 }, /between 1000 and 300000/],
+    [{ selector: "#img", url: "https://example.test/a.jpg" }, /unknown field "url"/],
+  ]) assert.throws(() => validateOptions("save-image", opts), expected);
+
+  assert.throws(() => checkSaveImageSupport({}), /Update.*save-image/);
+  assert.doesNotThrow(() => checkSaveImageSupport({ saveImage: true }));
 });
 
 test("a request for a specific table cannot silently return the first table on an old add-on", () => {

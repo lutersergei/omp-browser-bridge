@@ -98,6 +98,7 @@ function broadcastClients() {
 let seq = 0;
 
 let extensionBrowserSession = null;
+const MAX_INBOUND_NATIVE_MSG = 64 * 1024 * 1024; // 64 MiB inbound safety cap from Firefox
 // V5: Accumulate stdin chunks without quadratic concat
 const stdinChunks = [];
 let stdinTotalLen = 0;
@@ -115,6 +116,12 @@ process.stdin.on("data", (chunk) => {
       // Span across first chunks
       const head = Buffer.concat(stdinChunks, 4);
       len = le ? head.readUInt32LE(0) : head.readUInt32BE(0);
+    }
+
+    if (len > MAX_INBOUND_NATIVE_MSG) {
+      console.error(`Extension message exceeded 64 MiB limit (${len} bytes).`);
+      shutdown();
+      return;
     }
 
     if (stdinTotalLen < 4 + len) break;

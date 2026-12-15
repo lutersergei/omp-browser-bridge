@@ -1,6 +1,6 @@
 [package]
 name = "omp-firefox-host"
-version = "0.3.5"
+version = "0.3.6"
 edition = "2021"
 description = "High-performance native messaging host for omp Firefox browser bridge"
 authors = ["Omair Ahmed <omair.ahmed@gmail.com>"]

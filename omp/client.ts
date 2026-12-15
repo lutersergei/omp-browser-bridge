@@ -293,11 +293,18 @@ export class FirefoxBridge {
   }
 
   #onData(chunk: string): void {
+    const MAX_INCOMING_MESSAGE_BYTES = 64 * 1024 * 1024;
     this.#buffer += chunk;
     let nl: number;
     while ((nl = this.#buffer.indexOf("\n")) >= 0) {
       const line = this.#buffer.slice(0, nl);
       this.#buffer = this.#buffer.slice(nl + 1);
+      if (Buffer.byteLength(line, "utf8") > MAX_INCOMING_MESSAGE_BYTES) {
+        this.#buffer = "";
+        this.#fail(new Error("Firefox bridge message exceeded 64 MiB limit"));
+        this.#socket.destroy();
+        return;
+      }
       if (!line.trim()) continue;
       let msg: Reply & { type?: string; handoffId?: number; tab?: { id?: number; title?: string } };
       try {
@@ -317,6 +324,11 @@ export class FirefoxBridge {
       if (!p) continue;
       if (msg.ok) p.resolve(msg.result);
       else p.reject(new Error(msg.error || "Firefox request failed"));
+    }
+    if (Buffer.byteLength(this.#buffer, "utf8") > MAX_INCOMING_MESSAGE_BYTES) {
+      this.#buffer = "";
+      this.#fail(new Error("Firefox bridge message exceeded 64 MiB limit"));
+      this.#socket.destroy();
     }
   }
 

@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-15
+
+### Added
+- `save-image` (`zen-bridge save-image` and `firefox_save_image`, `exec` approval): save the underlying JPEG, PNG, or WebP resource of a visible loaded HTML `<img>` (up to 16 MiB) to a private temporary file (`0600`) without re-encoding or loading image bytes into LLM context. Supports `data:` (base64), `blob:`, same-origin HTTP(S), and anonymous cross-origin CORS HTTP(S) strictly via page-context `content.fetch()` with `redirect: "error"`, `referrerPolicy: "no-referrer"`, streaming byte limits, binary signature verification, and real `AbortController` cancellation on Pause/disconnect.
+- Standalone `blur` action in `act` (no scrolling or synthetic `change`), plus `blur` and `saveImage` capability flags in `ping` / `status` and `checkActSupport()` preflight checks.
+- Symmetric 64 MiB inbound message caps in `host/host.mjs` and `omp/client.ts`.
+
+### Fixed
+- `press("Enter")` now dispatches `keypress` with per-event legacy `keyCode`/`which`/`charCode` values (`keydown`/`keyup`: `charCode: 0`; `keypress`: `13` for Enter and character code for printable keys), and both `press()` and `typeText()` honor `preventDefault()` on `keypress` so cancelled handlers do not trigger `requestSubmit()`, `click()`, or character insertion.
+- Updated `SKILL.md`, `README.md`, `SECURITY.md`, and `amo/reviewer-notes.md` with image-selector discovery guidance and accurate permission/network notes.
+
 ## [0.3.5] - 2026-12-15
 
 ### Added

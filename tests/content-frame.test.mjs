@@ -1018,3 +1018,295 @@ test("content: image:decoded tracks lifecycle, previousSrc, stale decode, retry,
   await handle({ op: "clearImageWait", args: { waitId: "w1" } }, { id: "bridge" });
   assert.deepEqual({ ...(await poll({ selector: "#imgPage", image: "decoded", waitId: "w1" })).v }, { matches: false, observed: "decoding" });
 });
+
+test("content: press Enter dispatches keypress with legacy codes, honors preventDefault, and blur avoids scrolling", async () => {
+  class FakeEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      Object.assign(this, init);
+    }
+  }
+  class FakeKeyboardEvent extends FakeEvent {}
+  class FakeInputEvent extends FakeEvent {}
+
+  const win = { Event: FakeEvent, KeyboardEvent: FakeKeyboardEvent, InputEvent: FakeInputEvent };
+  let cancelKeypress = false;
+  let submits = 0;
+  let blurs = 0;
+  let scrolls = 0;
+  const events = [];
+
+  const inputEl = {
+    localName: "input",
+    isConnected: true,
+    value: "70",
+    form: { requestSubmit() { submits++; } },
+    ownerDocument: { defaultView: win },
+    getAttribute: () => null,
+    focus() {},
+    blur() { blurs++; },
+    scrollIntoView() { scrolls++; },
+    dispatchEvent(ev) {
+      events.push({ type: ev.type, key: ev.key, keyCode: ev.keyCode, which: ev.which, charCode: ev.charCode });
+      if (ev.type === "keypress" && cancelKeypress) return false;
+      return true;
+    },
+  };
+  const doc = {
+    defaultView: win,
+    children: [],
+    querySelector: sel => sel === "#zoom" ? inputEl : null,
+    querySelectorAll: () => [],
+  };
+  const { act } = loadContent(doc, win, { Event: FakeEvent, KeyboardEvent: FakeKeyboardEvent, InputEvent: FakeInputEvent });
+
+  // Enter sends keydown(13,13,0) -> keypress(13,13,13) -> requestSubmit -> keyup(13,13,0).
+  await act({ action: "press", selector: "#zoom", value: "Enter" }, false);
+  assert.equal(submits, 1);
+  assert.deepEqual(events, [
+    { type: "keydown", key: "Enter", keyCode: 13, which: 13, charCode: 0 },
+    { type: "keypress", key: "Enter", keyCode: 13, which: 13, charCode: 13 },
+    { type: "keyup", key: "Enter", keyCode: 13, which: 13, charCode: 0 },
+  ]);
+
+  // Cancelled keypress stops requestSubmit for Enter and stops character insertion for press/type, while still firing keyup.
+  events.length = 0;
+  cancelKeypress = true;
+  await act({ action: "press", selector: "#zoom", value: "Enter" }, false);
+  assert.equal(submits, 1);
+  assert.equal(events.map(e => e.type).join(","), "keydown,keypress,keyup");
+
+  events.length = 0;
+  await act({ action: "press", selector: "#zoom", value: "a" }, false);
+  assert.equal(inputEl.value, "70");
+  assert.deepEqual(events, [
+    { type: "keydown", key: "a", keyCode: 65, which: 65, charCode: 0 },
+    { type: "keypress", key: "a", keyCode: 97, which: 97, charCode: 97 },
+    { type: "keyup", key: "a", keyCode: 65, which: 65, charCode: 0 },
+  ]);
+
+  events.length = 0;
+  await act({ action: "type", selector: "#zoom", value: "b" }, false);
+  assert.equal(inputEl.value, "70");
+  assert.deepEqual(events.map(e => e.type), ["keydown", "keypress", "keyup", "change"]);
+
+  // blur does not scroll and does not synthesize change; dispatches fallback blur+focusout only when activeElement did not fire native blur.
+  events.length = 0;
+  const scrollsBefore = scrolls;
+  await act({ action: "blur", selector: "#zoom" }, false);
+  assert.equal(blurs, 1);
+  assert.equal(scrolls, scrollsBefore);
+  assert.deepEqual(events, []);
+
+  // Background-tab blur fallback when el is document.activeElement and native blur was suppressed.
+  inputEl.ownerDocument.activeElement = inputEl;
+  events.length = 0;
+  await act({ action: "blur", selector: "#zoom" }, false);
+  assert.equal(blurs, 2);
+  assert.deepEqual(events.map(e => e.type), ["blur", "focusout"]);
+  delete inputEl.ownerDocument.activeElement;
+});
+
+test("content: saveImage supports data/blob/same-origin/CORS via content.fetch, rejects unsafe cases and aborts cleanly", async () => {
+  // Test-only base64 Uint8Array helpers inside isolated VM (Node 18/22/24 lack ES2025 Uint8Array base64).
+  function loadWithBase64(doc, win = {}, extra = {}) {
+    let handle;
+    const browser = { runtime: { id: "bridge", onMessage: { addListener: fn => { handle = fn; } } } };
+    const ctx = {
+      document: doc,
+      window: win,
+      browser,
+      URL,
+      AbortController,
+      setTimeout,
+      clearTimeout,
+      crypto: webcrypto,
+      location: { href: "https://archive.test/view", origin: "https://archive.test" },
+      ...extra,
+    };
+    const polyfill = `
+      if (!Uint8Array.fromBase64) {
+        Uint8Array.fromBase64 = function(str) {
+          const clean = str.replace(/\\s+/g, "");
+          if (!/^[A-Za-z0-9+/]*={0,2}$/.test(clean) || clean.length % 4 === 1) throw new SyntaxError("bad base64");
+          const b = _NodeBuffer.from(clean, "base64");
+          return new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+        };
+      }
+      if (!Uint8Array.prototype.toBase64) {
+        Uint8Array.prototype.toBase64 = function() {
+          return _NodeBuffer.from(this.buffer, this.byteOffset, this.byteLength).toString("base64");
+        };
+      }
+    `;
+    runInNewContext(polyfill + "\n" + readFileSync(new URL("../firefox/content.js", import.meta.url), "utf8"), { ...ctx, _NodeBuffer: Buffer });
+    return { handle };
+  }
+
+  const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+  const JPEG_BYTES = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+  const WEBP_BYTES = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]);
+
+  const makeStream = (...chunks) => {
+    let i = 0;
+    return {
+      getReader: () => ({
+        async read() {
+          if (i >= chunks.length) return { done: true, value: undefined };
+          const next = chunks[i++];
+          return { done: false, value: typeof next === "function" ? await next() : next };
+        },
+        async cancel() {},
+        releaseLock() {},
+      }),
+    };
+  };
+
+  let fetchCalls = [];
+  let fetchHandler = async () => { throw new Error("unexpected fetch"); };
+  const img = {
+    localName: "img",
+    namespaceURI: "http://www.w3.org/1999/xhtml",
+    isConnected: true,
+    offsetWidth: 500,
+    complete: true,
+    naturalWidth: 3617,
+    naturalHeight: 2985,
+    currentSrc: `data:image/png;base64,${Buffer.from(PNG_BYTES).toString("base64")}`,
+    ownerDocument: null,
+  };
+  const doc = {
+    location: { href: "https://archive.test/view", origin: "https://archive.test" },
+    children: [],
+    querySelector: sel => sel === "#imgPage" ? img : null,
+    querySelectorAll: () => [],
+  };
+  img.ownerDocument = doc;
+  const win = { location: doc.location };
+  doc.defaultView = win;
+
+  const { handle } = loadWithBase64(doc, win, {
+    // Privileged fetch must NEVER be used.
+    fetch: () => { throw new Error("privileged fetch must never be called"); },
+    content: {
+      fetch(url, opts) {
+        fetchCalls.push({ url, opts });
+        return fetchHandler(url, opts);
+      },
+    },
+  });
+  const save = args => handle({ op: "saveImage", args: { selector: "#imgPage", requestId: "r1", deadlineAt: Date.now() + 5000, ...args } }, { id: "bridge" });
+
+  // 1. data: PNG succeeds and rejects SVG data URLs.
+  const dataOk = await save();
+  assert.equal(dataOk.ok, true, dataOk.e);
+  assert.equal(dataOk.v.source, "data");
+  assert.equal(dataOk.v.mimeType, "image/png");
+  assert.equal(dataOk.v.size, PNG_BYTES.length);
+  assert.equal(dataOk.v.naturalWidth, 3617);
+  assert.deepEqual(Buffer.from(dataOk.v.data, "base64"), Buffer.from(PNG_BYTES));
+
+  img.currentSrc = `data:image/svg+xml;base64,${Buffer.from("<svg/>").toString("base64")}`;
+  assert.match((await save()).e, /not a supported JPEG, PNG, or WebP/);
+
+  // 2. same-origin HTTP uses mode:same-origin, credentials:same-origin, redirect:error, referrerPolicy:no-referrer.
+  img.currentSrc = "https://archive.test/scans/16.jpg";
+  fetchCalls = [];
+  fetchHandler = async () => ({
+    ok: true, status: 200,
+    headers: { get: k => k.toLowerCase() === "content-type" ? "image/jpeg" : null },
+    body: makeStream(JPEG_BYTES),
+  });
+  const sameOk = await save();
+  assert.equal(sameOk.ok, true, sameOk.e);
+  assert.equal(sameOk.v.source, "http");
+  assert.equal(sameOk.v.mimeType, "image/jpeg");
+  assert.equal(fetchCalls[0].opts.mode, "same-origin");
+  assert.equal(fetchCalls[0].opts.credentials, "same-origin");
+  assert.equal(fetchCalls[0].opts.redirect, "error");
+  assert.equal(fetchCalls[0].opts.referrerPolicy, "no-referrer");
+
+  // 3. cross-origin HTTP uses mode:cors and credentials:omit (no cookies!).
+  img.currentSrc = "https://cdn.example/scans/16.webp";
+  fetchCalls = [];
+  fetchHandler = async () => ({
+    ok: true, status: 200,
+    headers: { get: k => k.toLowerCase() === "content-type" ? "image/webp" : null },
+    body: makeStream(WEBP_BYTES),
+  });
+  const corsOk = await save();
+  assert.equal(corsOk.ok, true, corsOk.e);
+  assert.equal(corsOk.v.mimeType, "image/webp");
+  assert.equal(fetchCalls[0].opts.mode, "cors");
+  assert.equal(fetchCalls[0].opts.credentials, "omit");
+
+  // 4. MIME mismatch rejected, embedded credentials rejected, oversized stream without Content-Length rejected.
+  fetchHandler = async () => ({
+    ok: true, status: 200,
+    headers: { get: k => k.toLowerCase() === "content-type" ? "image/png" : null },
+    body: makeStream(JPEG_BYTES),
+  });
+  assert.match((await save()).e, /does not match its binary signature/);
+
+  img.currentSrc = "https://user:pass@archive.test/scans/16.jpg";
+  assert.match((await save()).e, /embedded credentials/);
+
+  img.currentSrc = "https://archive.test/scans/huge.jpg";
+  const bigChunk = new Uint8Array(9 * 1024 * 1024);
+  bigChunk.set(JPEG_BYTES, 0);
+  fetchHandler = async () => ({
+    ok: true, status: 200,
+    headers: { get: () => null },
+    body: makeStream(bigChunk, new Uint8Array(9 * 1024 * 1024)),
+  });
+  assert.match((await save()).e, /16 MiB/);
+
+  // 5. blob: revoked error & currentSrc swap during read rejected.
+  img.currentSrc = "blob:https://archive.test/abc-123";
+  fetchHandler = async () => { throw new TypeError("Failed to fetch"); };
+  assert.match((await save()).e, /revoked or inaccessible/);
+
+  img.currentSrc = "https://archive.test/scans/16.jpg";
+  fetchHandler = async () => ({
+    ok: true, status: 200,
+    headers: { get: () => "image/jpeg" },
+    body: makeStream(() => { img.currentSrc = "https://archive.test/scans/17.jpg"; return JPEG_BYTES; }),
+  });
+  assert.match((await save()).e, /changed while saving/);
+
+  // 6. abortSaveImage cancels an in-flight read and concurrent saveImage returns busy.
+  img.currentSrc = "https://archive.test/scans/slow.jpg";
+  let releaseStream;
+  fetchHandler = async (_u, opts) => ({
+    ok: true, status: 200,
+    headers: { get: () => "image/jpeg" },
+    body: {
+      getReader: () => ({
+        read: () => new Promise((resolve, reject) => {
+          releaseStream = resolve;
+          opts.signal.addEventListener("abort", () => reject(opts.signal.reason), { once: true });
+        }),
+        async cancel() {},
+        releaseLock() {},
+      }),
+    },
+  });
+  const pending = save({ requestId: "req-abort" });
+  await new Promise(r => setImmediate(r));
+  const busy = await save({ requestId: "req-second" });
+  assert.equal(busy.ok, false);
+  assert.match(busy.e, /already in progress/);
+  await handle({ op: "abortSaveImage", args: { requestId: "req-abort", paused: true, reason: "Paused by user" } }, { id: "bridge" });
+  const aborted = await pending;
+  assert.equal(aborted.ok, false);
+  assert.match(aborted.e, /Paused by user/);
+  releaseStream?.({ done: true, value: undefined });
+
+  // 7. Missing content.fetch fails strictly without calling privileged fetch.
+  const noContent = loadWithBase64(doc, { location: doc.location }, {
+    fetch: () => { throw new Error("privileged fetch must never be called"); },
+  });
+  const failNoContent = await noContent.handle({ op: "saveImage", args: { selector: "#imgPage", requestId: "r-nc", deadlineAt: Date.now() + 5000 } }, { id: "bridge" });
+  assert.equal(failNoContent.ok, false);
+  assert.match(failNoContent.e, /content\.fetch.*unavailable/);
+});
