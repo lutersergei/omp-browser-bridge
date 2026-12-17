@@ -51,10 +51,13 @@ const actHelp = `zen-bridge act HANDLE JSON | -
     overlap by 25%. atEnd is the current extent, not proof the server is done.
     If settled is false, check the rows again before advancing.
   upload: files is a list of local paths, up to 50 MB per step.
-  wait: selector (visible), text (document substring unless scope is set),
-    url (substring), gone:true (wait for absence), frameSelector, timeoutMs
-    (default 10000). For exact matches use selector and either exactText
-    (trimmed visible text) or exactValue (including ""); omit text and gone.
+  wait: selector (any visible match; gone:true waits until all matches are absent),
+    text (document substring unless scope is set; scope to the target list/panel,
+    not broad "main"), url (substring), frameSelector, timeoutMs (default 10000).
+    For exact matches use selector and either exactText (trimmed visible text of
+    any matching element) or exactValue (including ""); omit text and gone.
+    Note: loaded:true on open/navigate means document complete, not SPA UI ready;
+    follow with a targeted wait for the expected element or list.
     For images (status.imageWait): selector + image:"decoded" (requires
     timeoutMs > 0; checks visible HTML <img>, complete, naturalWidth > 0, and
     decode()). Target the specific image selector (not broad "img" when icons

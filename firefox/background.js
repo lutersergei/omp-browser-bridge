@@ -494,7 +494,7 @@ function withTimeout(promise, ms, what) {
 function scriptError(e) {
   const m = String(e?.message || e);
   if (/Missing host permission|cannot be scripted|privileged/i.test(m)) {
-    return new Error("This page cannot be scripted by extensions (privileged Firefox or AMO page)");
+    return new Error("This page cannot be scripted by extensions (browser error page, privileged/about: page, or restricted domain)");
   }
   return e instanceof Error ? e : new Error(m);
 }

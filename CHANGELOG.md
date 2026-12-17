@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - SVG and non-HTML click activation: fall back to a synthetic `PointerEvent("click")` (distinguishing mouse `detail: 1|2` vs keyboard `detail: 0, pointerId: -1, pointerType: ""`) when `typeof el.click !== "function"`, guard `Space` activation with `alive(el)`, and handle SVG `<a>` `SVGAnimatedString` `href` safely in `describe()`.
 - Separate explicit content-script errors (`ContentOperationError`) from messaging/navigation transport errors in `firefox/background.js`, preventing errors whose selector or text contains `"navigat"` from being misclassified as page unload and continuing an `act` batch.
 - Fix `snapshot()` with `frameSelector` so an inaccessible or missing `frame.contentDocument` throws explicitly instead of silently falling back to the top-level document, validate `act.diff.selector` / `act.diff.frameSelector` as nonblank strings, and restrict `waitConditions()` capability checks in `omp/arguments.mjs` to `wait` steps.
+- Fix `wait` with `selector` (`exactText`, `exactValue`, visibility, and `gone: true`, including inside `anyOf` and `scope`) to inspect all visible matching elements instead of only the first match, reporting checked count and sample observed values on timeout.
+- Clarify the `scriptError` message when a tab cannot be scripted so browser error pages (e.g. `about:neterror`) are not mislabeled solely as privileged Firefox/AMO pages.
 
 ## [0.3.6] - 2026-12-15
 

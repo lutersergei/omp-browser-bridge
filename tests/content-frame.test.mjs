@@ -1658,3 +1658,110 @@ test("content: action text and exactText resolve unique visible targets across s
   assert.equal(rHiddenBadCss.ok, false);
   assert.match(rHiddenBadCss.e, /invalid selector/);
 });
+
+test("content: wait selector checks all visible matches for exactText, exactValue, visibility, gone, anyOf and scope", async () => {
+  const win = {
+    location: { href: "https://open.spotify.com/playlist/1" },
+    getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+  };
+  let playlistLinks = [];
+  let docInputs = [];
+  const doc = {
+    nodeType: 9,
+    defaultView: win,
+    children: [],
+    querySelector(sel) {
+      if (sel === "#playlist") return playlistScope;
+      return this.querySelectorAll(sel)[0] || null;
+    },
+    querySelectorAll(sel) {
+      if (sel === 'main a[href^="/track/"]') return [...playlistLinks, outsideTrack];
+      if (sel === "input") return docInputs;
+      if (sel === ".badge") return [hiddenFirst, track1];
+      return [];
+    },
+  };
+
+  const makeNode = (text, { visible = true, value, type } = {}) => ({
+    nodeType: 1,
+    localName: value !== undefined ? "input" : "a",
+    ownerDocument: doc,
+    innerText: text,
+    value,
+    type,
+    children: [],
+    checkVisibility: () => visible,
+    getAttribute: () => null,
+    hasAttribute: () => false,
+    matches: () => false,
+  });
+
+  const hiddenFirst = makeNode("Чучука", { visible: false });
+  const track1 = makeNode("HOOLIGANG", { visible: true });
+  const track2 = makeNode("Чучука", { visible: true });
+  const track3 = makeNode("Track 3", { visible: true });
+  const track4 = makeNode("Track 4", { visible: true });
+  const outsideTrack = makeNode("Чучука", { visible: true });
+  const pwdInput = makeNode("", { visible: true, value: "secret", type: "password" });
+  const textInput = makeNode("", { visible: true, value: "ready", type: "text" });
+
+  playlistLinks = [hiddenFirst, track1];
+  const playlistScope = {
+    nodeType: 1,
+    localName: "section",
+    ownerDocument: doc,
+    children: [],
+    checkVisibility: () => true,
+    matches: () => false,
+    hasAttribute: () => false,
+    querySelectorAll(sel) {
+      if (sel === 'a[href^="/track/"]') return playlistLinks;
+      return [];
+    },
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null;
+    },
+  };
+
+  docInputs = [textInput];
+  const { handle } = loadContent(doc, win);
+  const poll = async (args) => {
+    const res = await handle({ op: "check", args }, { id: "bridge" });
+    assert.equal(res.ok, true, res.e);
+    return res.v;
+  };
+
+  // 1. Only hidden "Чучука" + visible "HOOLIGANG" inside #playlist -> does NOT match, single visible keeps concise observed.
+  assert.deepEqual({ ...await poll({ scope: "#playlist", selector: 'a[href^="/track/"]', exactText: "Чучука" }) }, {
+    state: '"HOOLIGANG"',
+  });
+
+  // 2. Even though outsideTrack ("Чучука") is in main, #playlist scope ignores it.
+  playlistLinks = [track1, track3, track4, makeNode("Track 5", { visible: true })];
+  const scopedMiss = await poll({ scope: "#playlist", selector: 'a[href^="/track/"]', exactText: "Чучука" });
+  assert.equal(scopedMiss.state, '"HOOLIGANG", "Track 3", "Track 4", … (4 visible checked)');
+
+  // 3. Adding track2 ("Чучука") as a later match succeeds in plain wait, scoped wait, and wait.anyOf.
+  playlistLinks = [hiddenFirst, track1, track2];
+  assert.equal((await poll({ selector: 'main a[href^="/track/"]', exactText: "Чучука" })).matches, true);
+  assert.equal((await poll({ scope: "#playlist", selector: 'a[href^="/track/"]', exactText: "Чучука" })).state, "ready");
+  assert.equal((await poll({
+    scope: "#playlist",
+    anyOf: [
+      { name: "err", selector: ".err" },
+      { name: "added", selector: 'a[href^="/track/"]', exactText: "Чучука" },
+    ],
+  })).matched, "added");
+
+  // 4. Plain visibility and gone:true consider all matches, not just a hidden first match.
+  assert.equal(await poll({ selector: ".badge" }), true);
+  assert.equal(await poll({ selector: ".badge", gone: true }), false);
+  track1.checkVisibility = () => false;
+  assert.equal(await poll({ selector: ".badge", gone: true }), true);
+
+  // 5. exactValue still rejects visible password inputs even among multiple inputs.
+  docInputs = [textInput, pwdInput];
+  const pwdRes = await handle({ op: "check", args: { selector: "input", exactValue: "other" } }, { id: "bridge" });
+  assert.equal(pwdRes.ok, false);
+  assert.match(pwdRes.e, /Cannot inspect password values/);
+});

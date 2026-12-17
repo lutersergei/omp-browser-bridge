@@ -267,32 +267,57 @@
   }
 
   function forEachSelectorDeep(root, selector, visit) {
-    if (!root || isOverlay(root)) return;
+    if (!root || isOverlay(root)) return false;
 
     function visitMatches(scope) {
       // Invalid CSS must fail even when no elements match.
-      for (const el of scope.querySelectorAll(selector)) {
-        if (!isOverlay(el)) visit(el);
+      if (typeof scope.querySelectorAll === "function") {
+        const list = scope.querySelectorAll(selector);
+        if (list.length > 0) {
+          for (const el of list) {
+            if (!isOverlay(el) && visit(el) === true) return true;
+          }
+          return false;
+        }
       }
+      if (typeof scope.querySelector === "function") {
+        const first = scope.querySelector(selector);
+        if (first && !isOverlay(first) && visit(first) === true) return true;
+      }
+      return false;
     }
 
-    visitMatches(root);
+    if (visitMatches(root)) return true;
 
     function walk(node) {
-      if (isOverlay(node)) return;
+      if (isOverlay(node)) return false;
       const shadow = node.openOrClosedShadowRoot || node.shadowRoot;
       if (shadow) {
-        visitMatches(shadow);
-        for (const child of shadow.children || []) walk(child);
+        if (visitMatches(shadow)) return true;
+        for (const child of shadow.children || []) {
+          if (walk(child)) return true;
+        }
       }
-      for (const child of node.children || []) walk(child);
+      for (const child of node.children || []) {
+        if (walk(child)) return true;
+      }
+      return false;
     }
 
     if (root.nodeType === 9 || root.nodeType === 11) {
-      for (const child of root.children || []) walk(child);
-    } else {
-      walk(root);
+      for (const child of root.children || []) {
+        if (walk(child)) return true;
+      }
+      return false;
     }
+    return walk(root);
+  }
+
+  function frameVisible(frame) {
+    if (typeof frame.checkVisibility === "function" || typeof frame.getClientRects === "function" || frame.offsetWidth !== undefined || frame.offsetHeight !== undefined) {
+      return visible(frame);
+    }
+    return true;
   }
 
   function normalizeText(value) {
@@ -1400,28 +1425,76 @@
       if (!root) throw new Error(`Cannot access frame document for ${frameSelector} (cross-origin or sandboxed)`);
     }
     if (selector) {
-      let el = querySelectorDeep(root, selector);
-      if (!el && !frameSelector && !within) {
-        for (const frame of document.querySelectorAll("iframe, frame")) {
+      if (image !== undefined) {
+        let el = querySelectorDeep(root, selector);
+        if (!el && !frameSelector && !within) {
+          for (const frame of document.querySelectorAll?.("iframe, frame") || []) {
+            try {
+              const doc = frame.contentDocument;
+              if (doc) {
+                el = querySelectorDeep(doc, selector);
+                if (el) break;
+              }
+            } catch {}
+          }
+        }
+        return checkImage(el, { previousSrc, waitId, decodeTtlMs });
+      }
+      const roots = [root];
+      if (!frameSelector && !within) {
+        for (const frame of document.querySelectorAll?.("iframe, frame") || []) {
+          let doc;
           try {
-            const doc = frame.contentDocument;
-            if (doc) {
-              el = querySelectorDeep(doc, selector);
-              if (el) break;
-            }
-          } catch {}
+            doc = frame.contentDocument;
+          } catch {
+            doc = null;
+          }
+          if (doc && frameVisible(frame)) roots.push(doc);
         }
       }
-      if (image !== undefined) return checkImage(el, { previousSrc, waitId, decodeTtlMs });
-      found = !!el && (visible(el) || contentsVisibility(el) === true);
       if (exactText !== undefined || exactValue !== undefined) {
-        if (!found) return { matches: false, observed: el ? "hidden" : "missing" };
-        if (exactValue !== undefined && el.type === "password") throw new Error("Cannot inspect password values");
-        const actual = exactValue !== undefined ? el.value : (el.innerText ?? el.textContent).trim();
+        const expected = exactValue ?? exactText;
+        let matched = false;
+        let totalFound = 0;
+        let visibleCount = 0;
+        let singleObserved = null;
+        const samples = [];
+        for (const r of roots) {
+          if (forEachSelectorDeep(r, selector, (el) => {
+            totalFound++;
+            if (!(visible(el) || contentsVisibility(el) === true)) return false;
+            visibleCount++;
+            if (exactValue !== undefined && el.type === "password") throw new Error("Cannot inspect password values");
+            const actual = exactValue !== undefined ? el.value : (el.innerText ?? el.textContent ?? "").trim();
+            if (actual === expected) {
+              matched = true;
+              return true;
+            }
+            if (visibleCount === 1) {
+              singleObserved = typeof actual === "string" ? JSON.stringify(actual.slice(0, 160)) : "no value";
+            }
+            if (samples.length < 3) {
+              samples.push(typeof actual === "string" ? previewText(actual) : "no value");
+            }
+            return false;
+          })) break;
+        }
+        if (matched) return { matches: true, observed: JSON.stringify(expected.slice(0, 160)) };
+        if (totalFound === 0) return { matches: false, observed: "missing" };
+        if (visibleCount === 0) return { matches: false, observed: "hidden" };
+        if (visibleCount === 1) return { matches: false, observed: singleObserved };
+        const more = visibleCount > samples.length ? ", …" : "";
         return {
-          matches: actual === (exactValue ?? exactText),
-          observed: typeof actual === "string" ? JSON.stringify(actual.slice(0, 160)) : "no value",
+          matches: false,
+          observed: `${samples.join(", ")}${more} (${visibleCount} visible checked)`,
         };
+      }
+      found = false;
+      for (const r of roots) {
+        if (forEachSelectorDeep(r, selector, (el) => visible(el) || contentsVisibility(el) === true)) {
+          found = true;
+          break;
+        }
       }
     }
     if (found && text) {

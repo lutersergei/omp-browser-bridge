@@ -370,3 +370,16 @@ test("content errors containing navigation keywords stop the batch instead of ma
   assert.equal(unloaded.result.failedStep, undefined);
   assert.match(unloaded.result.steps[0], /page unloaded during action/);
 });
+
+test("unscriptable page error wording covers browser error pages instead of blaming only privileged/AMO pages", async () => {
+  const { call, tabs } = await extension("https://open.spotify.com/", async () => {
+    throw new Error("Receiving end does not exist");
+  });
+  tabs.executeScript = async () => {
+    throw new Error("Missing host permission for the tab");
+  };
+  const res = await call("snapshot", {});
+  assert.equal(res.ok, false);
+  assert.match(res.error, /browser error page/i);
+  assert.match(res.error, /cannot be scripted/i);
+});
