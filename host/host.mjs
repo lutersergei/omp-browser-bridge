@@ -93,7 +93,7 @@ function broadcastClients() {
   for (const { id, label } of clients.values()) {
     if (label) sessions.push({ id, label });
   }
-  sendToExtension({ type: "clients", count: clients.size, sessions });
+  sendToExtension({ type: "clients", count: clients.size, clientIds: [...clients.keys()], sessions });
 }
 let seq = 0;
 
@@ -171,7 +171,7 @@ process.stdin.on("data", (chunk) => {
     if (!p) continue;
     pending.delete(msg.id);
     if (!p.socket.destroyed) {
-      p.socket.write(`${JSON.stringify({ id: p.id, ok: msg.ok, result: msg.result, error: msg.error })}\n`);
+      p.socket.write(`${JSON.stringify({ id: p.id, ok: msg.ok, result: msg.result, error: msg.error, code: msg.code })}\n`);
     }
   }
 });

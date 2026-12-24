@@ -1,5 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { webcrypto } from "node:crypto";
+
+// Browser globals missing from the Node 18 test runner.
+globalThis.crypto ??= webcrypto;
+globalThis.navigator ??= { userAgent: "Firefox" };
+
+function mockDelay(t) {
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  const legacy = major < 20 || (major === 20 && minor < 11) || (major === 21 && minor < 2);
+  t.mock.timers.enable(legacy ? ["setTimeout"] : { apis: ["setTimeout"] });
+}
 let instance = 0;
 test.afterEach(() => {
   delete globalThis.browser;
@@ -33,12 +44,14 @@ async function extension(url, sendMessage) {
   globalThis.browser = browser;
   globalThis.document = { createElement: () => ({ querySelector: noop }) };
   await import(`../firefox/background.js?instance=${++instance}`);
-  const call = async (method, params) => {
+  const clients = clientIds => request({ type: "clients", clientIds, count: clientIds?.length ?? 1, sessions: [] });
+  await clients([1]);
+  const call = async (method, params, clientId = 1) => {
     const id = ++seq;
-    await request({ type: "request", id, method, params: { tabId: 7, ...params } });
+    await request({ type: "request", id, clientId, method, params: { tabId: 7, ...params } });
     return replies.get(id);
   };
-  return { act: (...steps) => call("act", { steps }), call, tabs: browser.tabs, pause: () => command("toggle-pause") };
+  return { act: (...steps) => call("act", { steps }), call, clients, tabs: browser.tabs, pause: () => command("toggle-pause") };
 }
 
 test("a non-final alternative wait rejects the entire native batch before the first action", async () => {
@@ -69,6 +82,88 @@ test("URL-only waits and a winning URL before DOM alternatives need no page perm
     assert.equal(response.result.matched, name);
   }
   assert.equal(attempts, 0);
+});
+
+test("a delay waits before dispatching the next action without probing the page", async t => {
+  const operations = [];
+  const { act } = await extension("https://example.test/", async (_, { op }) => {
+    operations.push(op);
+    return { ok: true, v: "input" };
+  });
+  mockDelay(t);
+
+  const reply = act({ action: "wait", delayMs: 20 }, { action: "fill", selector: "#title", value: "New" });
+  t.mock.timers.tick(19);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(operations, []);
+
+  t.mock.timers.tick(1);
+  assert.deepEqual((await reply).result.steps, ["wait ✓", "fill input"]);
+  assert.deepEqual(operations, ["act"]);
+});
+
+test("Pause cancels a delay immediately and Resume does not dispatch the next action", async t => {
+  const operations = [];
+  const { act, pause } = await extension("https://example.test/", async (_, { op }) => {
+    operations.push(op);
+    return { ok: true, v: "input" };
+  });
+  mockDelay(t);
+
+  const reply = act({ action: "wait", delayMs: 5_000 }, { action: "fill", selector: "#title", value: "New" });
+  pause();
+  pause();
+
+  const response = await Promise.race([reply, new Promise(resolve => setImmediate(resolve))]);
+  assert.ok(response, "Pause must settle the request without waiting for the timer");
+  assert.equal(response.result.failedStep, 1);
+  assert.deepEqual(response.result.steps, []);
+  assert.match(response.result.error, /paused/);
+
+  t.mock.timers.tick(5_000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(operations, []);
+});
+
+test("a departing CLI cancels only its own delayed action; an old host refuses before dispatch", async t => {
+  const sent = [];
+  const { call, clients } = await extension("https://example.test/", async (_, { args }) => {
+    sent.push(args.value);
+    return { ok: true, v: "input" };
+  });
+  mockDelay(t);
+  const delay = { action: "wait", delayMs: 400 };
+  const fill = value => ({ action: "fill", selector: "#title", value });
+  await clients([1, 2]);
+  assert.equal((await call("ping", {})).result.delayMs, true);
+  const first = call("act", { steps: [delay, fill("abandoned")] }, 1);
+  const second = call("act", { steps: [delay, fill("kept")] }, 2);
+  await clients([2]);
+  t.mock.timers.tick(400);
+  assert.match((await first).result.error, /Client disconnected/);
+  assert.equal((await second).result.error, undefined);
+  await clients(undefined);
+  assert.equal((await call("ping", {})).result.delayMs, false);
+  assert.match((await call("act", { steps: [fill("old"), delay] })).error, /native host/);
+  assert.deepEqual(sent, ["kept"]);
+});
+
+test("a delay does not succeed if the target tab closes before it ends", async t => {
+  const operations = [];
+  const { act, tabs } = await extension("https://example.test/", async (_, { op }) => {
+    operations.push(op);
+    return { ok: true, v: "input" };
+  });
+  mockDelay(t);
+
+  const reply = act({ action: "wait", delayMs: 0 }, { action: "fill", selector: "#title", value: "New" });
+  tabs.get = async () => { throw new Error("Invalid tab ID: 7"); };
+  t.mock.timers.tick(1);
+
+  const { result } = await reply;
+  assert.equal(result.failedStep, 1);
+  assert.deepEqual(result.steps, []);
+  assert.deepEqual(operations, []);
 });
 
 test("zero timeout checks once even when the response is asynchronous and keeps DOM priority over a URL", async () => {
@@ -161,6 +256,40 @@ test("stale results never confirm a search and timeouts preserve the completed p
   const success = (await act(fill, wait)).result;
   assert.equal(success.matched, "results");
   assert.equal(success.failedStep, undefined);
+});
+
+test("a missing named target blocks the next action even on a matching URL", async () => {
+  const actions = [];
+  const { act } = await extension("https://example.test/dashboards", async (_, { op, args }) => {
+    if (op === "act") actions.push(args.action);
+    return { ok: true, v: args.role === "menuitem" && args.exactName === "Import" };
+  });
+  const wait = { action: "wait", role: "menuitem", exactName: "Import", url: "/dashboards", timeoutMs: 0 };
+  const click = { action: "click", ref: 12 };
+  assert.equal((await act({ ...wait, exactName: "Other" }, click)).result.failedStep, 1);
+  assert.deepEqual(actions, []);
+  assert.equal((await act(wait, click)).result.error, undefined);
+  assert.deepEqual(actions, ["click"]);
+});
+
+test("closed tab preserves the completed prefix, and page errors cannot impersonate browser errors", async () => {
+  const { act, call, tabs } = await extension("https://example.test/", async () => ({ ok: false, e: "Invalid tab ID: 7" }));
+  const pageError = await call("snapshot", {});
+  assert.equal(pageError.error, "Invalid tab ID: 7");
+  assert.equal(pageError.code, undefined);
+  let sent = 0;
+  tabs.get = async () => { throw new Error("Invalid tab ID: 7"); };
+  tabs.sendMessage = async () => {
+    if (++sent === 1) return { ok: true, v: "first" };
+    throw new Error("Invalid tab ID: 7");
+  };
+  const step = { action: "focus", ref: 2 };
+  const { result } = await act(step, step, step);
+  assert.equal(result.code, "TAB_CLOSED");
+  assert.equal(result.failedStep, 2);
+  assert.deepEqual(result.steps, ["focus first"]);
+  assert.equal(sent, 2);
+  assert.equal((await call("snapshot", {})).code, "TAB_CLOSED");
 });
 
 test("a later timeout and unavailable tab do not erase per-step scroll positions", async () => {

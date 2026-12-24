@@ -126,6 +126,24 @@ When enabled, the following tools become active in `omp`:
 | `firefox_download` | `exec` | Click an HTTP(S) download link by `ref` or `selector` and confirm the local path, size and status. For a button supply `expectedUrl`. Firefox does not identify the initiating tab; a missing source referrer, multiple matching downloads or a timeout cannot confirm success. Do not retry the click automatically. |
 | `firefox_save_image` | `exec` | Save the underlying JPEG, PNG, or WebP resource of a visible loaded HTML `<img>` (up to 16 MiB) to a private temporary file (`0600`) without re-encoding or loading image bytes into LLM context. Uses page-context `content.fetch()` for `blob:`, same-origin HTTP(S), and anonymous cross-origin CORS HTTP(S), plus local base64 decoding for `data:`. Does not support `<canvas>`. |
 
+### Aiming at charts and finding labelled controls (0.3.8+)
+
+Use these steps in `zen-bridge act` or `firefox_act`:
+
+```json
+{"steps":[
+  {"action":"hover","selector":".u-over","offsetX":0.88,"offsetY":0.85},
+  {"action":"wait","delayMs":400},
+  {"action":"wait","role":"tooltip","name":"Requests"}
+]}
+```
+
+- `pointerOffsets`: supply both fractions from the top left of the element (0 to 1) for hover, click or double-click. Omit both for the usual behavior.
+- `roleName`: instead of `ref` or `selector`, use e.g. `{"action":"click","role":"button","name":"Select folder"}`. This uses the bridge's snapshot roles and full names (including ARIA and associated labels), not a full accessibility tree. `name` is a case-sensitive substring, `exactName` matches after whitespace normalization. Actions require one visible match. A direct `wait` accepts any visible match; `gone:true` waits for none. In `anyOf`, `name` remains the outcome label and role targeting is not accepted.
+- `delayMs`: a standalone pause of 0-5000 ms. Prefer waiting for the actual control. Pause or disconnecting the requesting client during the delay cancels it. Update both the native host and add-on to 0.3.8, then reconnect. Check `zen-bridge status` for `delayMs:true` first.
+
+Snapshots include `visibilityState` only when not visible and `readyState` only before completion. A background page can contain menu text before it renders. Wait for the visible menu item, not document text. The bridge never activates it automatically. On `TAB_CLOSED`, inspect completed steps and find or receive the intended tab again; do not replay clicks blindly.
+
 ### Reading cards and waiting for outcomes (0.3.3+)
 
 In `extract`, mix text selectors and raw HTML attributes in one request:

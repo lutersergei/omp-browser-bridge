@@ -18,6 +18,9 @@ function waitConditions(step) {
 }
 
 export function checkActSupport(info, steps) {
+  if (!info?.roleName && steps.some(s => s.role !== undefined)) throw new Error("Update the Firefox add-on to use role and name");
+  if (!info?.pointerOffsets && steps.some(s => s.offsetX !== undefined)) throw new Error("Update the Firefox add-on to use pointer offsets");
+  if (!info?.delayMs && steps.some(s => s.delayMs !== undefined)) throw new Error("Update the Firefox add-on and native host to use delayMs");
   if (!info?.scopedWait && steps.some(s => s.scope !== undefined)) {
     throw new Error("Update the Firefox add-on to use scoped waits before running this batch");
   }

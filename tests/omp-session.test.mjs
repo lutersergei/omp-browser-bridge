@@ -120,6 +120,36 @@ pluginTest("a colliding numeric ID is stale after automatic reconnect until redi
   assert.equal(body(await run("snapshot", { tabId: 7 })), "New profile");
 });
 
+pluginTest("an error message from the page cannot clear a live tab by imitating TAB_CLOSED", async t => {
+  let fail = false;
+  const current = profile("current", [tab(7, "Search")], () => {
+    if (fail) throw new Error("TAB_CLOSED: page error");
+    return "Still here";
+  });
+  const { run } = await openPlugin(t, current);
+  await run("tabs");
+  await run("snapshot", { tabId: 7 });
+  fail = true;
+  await assert.rejects(run("snapshot"), /page error/);
+  fail = false;
+  assert.equal(body(await run("snapshot")), "Still here");
+});
+
+pluginTest("closing a tab after the last click clears selection without selecting a namesake or inventing a failed step", async t => {
+  const current = profile("current", [tab(7, "Search"), tab(8, "Search")]);
+  const { run } = await openPlugin(t, current);
+  await run("tabs");
+  await run("snapshot", { tabId: 7 });
+  current.act = () => ({ steps: ["click Done"], code: "TAB_CLOSED", error: "TAB_CLOSED", tabError: "TAB_CLOSED" });
+  const result = await run("act", { snapshot: true, steps: [{ action: "click", ref: 1 }] });
+  assert.equal(result.details.code, "TAB_CLOSED");
+  assert.equal(result.details.failedStep, undefined);
+  assert.match(output(result), /1\. click Done/);
+  await assert.rejects(run("snapshot"), /No current tab/);
+  await assert.rejects(run("snapshot", { tabId: 7 }), /Unknown tab ID 7/);
+  assert.equal(body(await run("snapshot", { tabId: 8 })), "Page text");
+});
+
 pluginTest("a failed follow-up snapshot cannot erase a wait timeout and completed steps", async t => {
   const current = profile("current", [tab(7, "Search")], () => { throw new Error("frame removed"); });
   const { run } = await openPlugin(t, current);

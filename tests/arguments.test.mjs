@@ -33,6 +33,35 @@ test("explicit clearing is valid, but missing input and invalid timers cannot re
   }
 });
 
+test("pointer targets, names and pauses cannot silently degrade before a batch", () => {
+  const click = { action: "click", selector: "#apply" };
+  const named = { action: "click", role: "button", name: "Select folder" };
+  const point = { action: "hover", ref: 1, offsetX: 0, offsetY: 1 };
+  const delay = { action: "wait", delayMs: 5000 };
+  for (const step of [named, point, delay]) {
+    assert.throws(() => checkActSupport({ actionText: true }, [click, step]), /Update the Firefox add-on/);
+  }
+  for (const [step, reason] of [
+    [{ ...point, offsetX: undefined }, /both offsetX/],
+    [{ ...point, offsetY: 1.001 }, /offsetY/],
+    [{ ...point, offsetX: -0.01 }, /offsetX/],
+    [{ ...point, offsetX: "0" }, /offsetX/],
+    [{ ...point, action: "focus" }, /unknown field/],
+    [{ ...named, ref: 1 }, /cannot be combined/],
+    [{ ...named, selector: "button" }, /cannot be combined/],
+    [{ ...named, exactName: "New" }, /either name/],
+    [{ ...named, name: " " }, /either name/],
+    [{ ...named, role: undefined }, /use role/],
+    [{ ...named, action: "wait", text: "New" }, /cannot be combined/],
+    [{ ...delay, selector: "#save" }, /unknown field/],
+    [{ ...delay, timeoutMs: 250 }, /unknown field/],
+    [{ ...delay, anyOf: [] }, /unknown field/],
+    ...[-1, 0.3, 5001, "300"].map(delayMs => [{ ...delay, delayMs }, /delayMs/]),
+  ]) assert.throws(() => validateOptions("act", { steps: [click, step] }), reason);
+  const budget = steps => validateOptions("act", { steps });
+  assert.equal(budget([named, point, delay]) - budget([named, point]), 5000);
+});
+
 test("scoped waits validate the capture point and require a supporting add-on before input", () => {
   const fill = { action: "fill", selector: "#q", value: "Bach" };
   const wait = {

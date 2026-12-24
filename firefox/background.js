@@ -33,6 +33,15 @@ let hostConnected = false;
 let lastDisconnectError = null;
 let activeSaveImage = null; // { requestId, tabId, cancelled, cancelReason }
 let saveImageSequence = 0;
+// Unlabelled CLI clients are absent from the handoff list, but own their own delays.
+let connectedOwners = null;
+const activeDelays = new Map();
+
+function cancelDelays(reason, keep) {
+  for (const [cancel, owner] of activeDelays) {
+    if (!keep?.has(owner)) cancel(reason);
+  }
+}
 
 function cancelActiveSaveImage(reason, byPause = false) {
   if (!activeSaveImage) return;
@@ -47,7 +56,10 @@ function cancelActiveSaveImage(reason, byPause = false) {
 
 function setPausedState(next) {
   paused = !!next;
-  if (paused) cancelActiveSaveImage(PAUSE_ERROR, true);
+  if (paused) {
+    cancelDelays(PAUSE_ERROR);
+    cancelActiveSaveImage(PAUSE_ERROR, true);
+  }
 }
 
 browser.storage.local.get({ allowEval: false, paused: false, groupTabs: true, showCursor: true }).then((res) => {
@@ -343,6 +355,8 @@ function connect() {
       lastDisconnectError = err;
       clients = 0;
       sessions = null;
+      connectedOwners = null;
+      cancelDelays("Host process disconnected");
       cancelActiveSaveImage("Host process disconnected");
       for (const pending of pendingHandoffs.values()) pending.resolve(false);
       updateBadge();
@@ -365,6 +379,9 @@ function connect() {
   }
 }
 
+const TAB_CLOSED = "TAB_CLOSED: tab closed. Find or receive the intended tab again before continuing.";
+const missingTab = e => !(e instanceof ContentOperationError) && /^(Invalid tab ID|No tab with id)\b/i.test(e.message);
+
 async function onHostMessage(msg, source) {
   if (port !== source) return;
   if (msg.type === "tabHandoffResult") {
@@ -376,6 +393,8 @@ async function onHostMessage(msg, source) {
     retryMs = 2000;
     const prevClients = clients;
     clients = msg.count;
+    connectedOwners = msg.clientIds ? new Set(msg.clientIds.map(sessionKey)) : null;
+    if (activeDelays.size) cancelDelays("Client disconnected", connectedOwners);
     sessions = Array.isArray(msg.sessions) ? msg.sessions : null;
     for (const pending of pendingHandoffs.values()) {
       if (!sessions?.some(({ id }) => id === pending.clientId)) pending.resolve(false);
@@ -407,8 +426,9 @@ async function onHostMessage(msg, source) {
       recordActivity(msg.method, summary, !stepError, stepError || undefined);
     }
   } catch (e) {
-    const errorMsg = String(e?.message || e);
-    reply = { type: "response", id: msg.id, ok: false, error: errorMsg };
+    const closed = missingTab(e);
+    const errorMsg = closed ? TAB_CLOSED : String(e?.message || e);
+    reply = { type: "response", id: msg.id, ok: false, error: errorMsg, code: closed ? "TAB_CLOSED" : undefined };
     if (!quiet) {
       recordActivity(msg.method, summary, false, errorMsg);
     }
@@ -568,7 +588,7 @@ async function runActSteps(tabId, steps, timeoutMs, owner) {
     try {
       if (paused) throw new Error(PAUSE_ERROR);
       if (step.action === "wait") {
-        const matched = await waitFor(tabId, step, before);
+        const matched = await waitFor(tabId, step, before, owner);
         before = undefined;
         if (matched !== undefined) result.matched = matched;
         done.push(matched === undefined ? "wait ✓" : `wait ✓ matched=${JSON.stringify(matched)}`);
@@ -616,6 +636,11 @@ async function runActSteps(tabId, steps, timeoutMs, owner) {
     result.tab = await tabInfo(tabId, owner);
   } catch (e) {
     result.tabError = e.message;
+    if (missingTab(e)) {
+      result.code = "TAB_CLOSED";
+      result.tabError = TAB_CLOSED;
+      result.error ??= TAB_CLOSED;
+    }
   }
   return result;
 }
@@ -826,7 +851,29 @@ async function matchAlternatives(tabId, conditions, currentUrl, waitId, decodeTt
 
 let waitSequence = 0;
 
-async function waitFor(tabId, step, before) {
+async function waitFor(tabId, step, before, owner) {
+  if (step.delayMs !== undefined) {
+    if (!connectedOwners?.has(owner)) throw new Error("Client disconnected");
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(async () => {
+        try {
+          await browser.tabs.get(tabId);
+          resolve();
+        } catch (e) {
+          reject(e);
+        } finally {
+          activeDelays.delete(cancel);
+        }
+      }, step.delayMs);
+      const cancel = (reason) => {
+        clearTimeout(timer);
+        activeDelays.delete(cancel);
+        reject(new Error(reason));
+      };
+      activeDelays.set(cancel, owner);
+    });
+  }
+
   const { selector, text, exactText, exactValue, image, previousSrc, url, gone, frameSelector, scope, changed, anyOf, timeoutMs = 10000 } = step;
   if (changed && before === undefined) throw new Error("Missing pre-input baseline; inspect the results before continuing");
   const expected = exactValue ?? exactText;
@@ -857,8 +904,9 @@ async function waitFor(tabId, step, before) {
           const matched = await matchAlternatives(tabId, anyOf, currentUrl, waitId, decodeTtlMs);
           if (matched !== undefined) return matched;
         } else if (!url || currentUrl.includes(url) !== !!gone) {
-          if (!selector && !text) return;
+          if (!selector && !text && !step.role) return;
           const args = { selector, text, exactText, exactValue, gone: !!gone, frameSelector, expectedUrl: currentUrl };
+          if (step.role) Object.assign(args, { role: step.role, name: step.name, exactName: step.exactName });
           if (image !== undefined) args.image = image;
           if (previousSrc !== undefined) args.previousSrc = previousSrc;
           if (waitId !== undefined) {
@@ -893,6 +941,7 @@ async function waitFor(tabId, step, before) {
   }
   let detail = "";
   if (anyOf) detail = `: none matched ${JSON.stringify(anyOf.map(c => c.name))}`;
+  else if (step.role) detail = `: ${step.role} ${JSON.stringify(step.exactName ?? step.name)} not ${gone ? "gone" : "visible"}`;
   else if (expected !== undefined) detail = `: ${selector} expected ${JSON.stringify(expected.slice(0, 160))}, last observed ${observed}`;
   else if (image !== undefined) detail = `: ${selector} expected decoded image, last observed ${observed}`;
   if (scope) detail += `; scope ${scope}, last observed: ${observed}`;
@@ -908,7 +957,7 @@ const methods = {
       version: VERSION, paused, browserSession, userAgent: navigator.userAgent,
       exactWait: true, waitAnyOf: true, scopedWait: true, scrollMetrics: true,
       extractAttributes: true, extractProperties: true, imageWait: true, screenshotMetadata: true,
-      blur: true, saveImage: true, actionText: true,
+      blur: true, saveImage: true, actionText: true, roleName: true, pointerOffsets: true, delayMs: connectedOwners !== null,
       tabHandoff: sessions !== null,
     };
   },
@@ -993,6 +1042,7 @@ const methods = {
     validateSteps(steps, timeoutMs, document.createElement("div"));
     try {
       for (const step of steps) {
+        if (step.delayMs !== undefined && !connectedOwners) throw new Error("Update the native host to use delayMs");
         if (step.action === "upload" && step.files.some(id => !staged.has(id))) {
           throw new Error("Staged upload expired or missing; retry the step");
         }

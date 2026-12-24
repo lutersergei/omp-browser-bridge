@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.8] - 2026-12-24
+
+### Added
+- Target actions and waits by `role` plus `name` or `exactName`, including icon buttons and labelled inputs.
+- Aim `hover`, `click` and `dblclick` within an element using paired `offsetX` and `offsetY` fractions. Without offsets, ordinary HTML clicks still use native activation.
+- Pause a batch with a standalone `wait` + `delayMs` (0-5000 ms). Pause or client disconnect cancels the delay. Requires the updated native host.
+- Snapshots flag hidden or still-loading documents. A closed tab reports `TAB_CLOSED` without switching to another tab or losing completed steps.
+
+### Fixed
+- Scoped waits respect the requested URL and ignore hidden frames.
+
 ## [0.3.7] - 2026-12-15
 
 ### Added

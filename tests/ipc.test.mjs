@@ -149,6 +149,11 @@ async function exerciseHandoff(reader, sendNative, endpoint, first, firstReader)
     second.end();
     const disconnected = await reader.nextMessage();
     assert.deepEqual(disconnected.sessions, [firstSession]);
+    assert.deepEqual(disconnected.clientIds, [firstSession.id]);
+    write(first, { id: 3, method: "snapshot", params: { tabId: 7 } });
+    const query = await reader.nextMessage();
+    sendNative({ type: "response", id: query.id, ok: false, code: "TAB_CLOSED", error: "closed" });
+    assert.equal((await firstReader.nextMessage()).code, "TAB_CLOSED");
     sendNative(handoff);
     assert.deepEqual(await reader.nextMessage(), { ...ack, clientId: secondSession.id, ok: false });
 
@@ -188,7 +193,7 @@ describe("host process IPC round-trip", () => {
 
       // 2. Expect host reply: { type: "clients", count: 0 }
       const helloReply = await reader.nextMessage();
-      assert.deepEqual(helloReply, { type: "clients", count: 0, sessions: [] });
+      assert.deepEqual(helloReply, { type: "clients", count: 0, clientIds: [], sessions: [] });
 
       // 3. Wait for host to write metadata file and listen on socket
       const metaPath = path.join(tmpDir, `${hostProc.pid}.json`);
@@ -218,7 +223,8 @@ describe("host process IPC round-trip", () => {
       await connection;
 
       const clientConnectMsg = await reader.nextMessage();
-      assert.deepEqual(clientConnectMsg, { type: "clients", count: 1, sessions: [] });
+      assert.equal(clientConnectMsg.count, 1);
+      assert.deepEqual(clientConnectMsg.sessions, []);
 
       // Host forwards to extension as a native message { type: "request", id: <seq>, method: "ping", params: {} }
       const extRequest = await reader.nextMessage();
@@ -226,6 +232,7 @@ describe("host process IPC round-trip", () => {
       assert.equal(extRequest.method, "ping");
       assert.ok(extRequest.id > 0);
       assert.notEqual(extRequest.clientId, 999);
+      assert.deepEqual(clientConnectMsg.clientIds, [extRequest.clientId]);
 
       // Extension replies to host via stdin: { type: "response", id: <seq>, ok: true, result: { version: "0.2.3" } }
       hostProc.stdin.write(
@@ -247,7 +254,7 @@ describe("host process IPC round-trip", () => {
       socket.end();
       // Host sends updated client count: count: 0
       const clientDisconnectMsg = await reader.nextMessage();
-      assert.deepEqual(clientDisconnectMsg, { type: "clients", count: 0, sessions: [] });
+      assert.deepEqual(clientDisconnectMsg, { type: "clients", count: 0, clientIds: [], sessions: [] });
 
       // 6. Close host stdin -> triggers host shutdown
       hostProc.stdin.end();
@@ -352,6 +359,7 @@ describe("host process IPC round-trip", () => {
       clientSocket.write(`${JSON.stringify({ id: 202, method: "ping", params: {} })}\n`);
       const rpcReq = await rpcReqPromise;
       assert.equal(rpcReq.method, "ping");
+      assert.deepEqual(clientConnectedFrame.clientIds, [rpcReq.clientId]);
 
       // Extension responds
       hostProc.stdin.write(encodeNativeFrame({ type: "response", id: rpcReq.id, ok: true, result: [{ id: 1, title: "Test" }] }));

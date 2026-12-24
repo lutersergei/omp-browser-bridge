@@ -1465,6 +1465,104 @@ test("content: SVG click, dblclick, Enter/Space activation use PointerEvent fall
   assert.equal(frameSvg.events.find(e => e.type === "click")?.kind, "FramePointerEvent");
 });
 
+test("content: offset mouse actions keep frame-local events and the top-level cursor aligned", async () => {
+  class MouseEvent {
+    constructor(type, init) { Object.assign(this, { type }, init); }
+  }
+  class PointerEvent extends MouseEvent {}
+  const win = {
+    scrollX: 400,
+    scrollY: 500,
+    getComputedStyle: () => ({ borderLeftWidth: "3px", borderTopWidth: "4px", paddingLeft: "4px", paddingTop: "5px" }),
+    addEventListener() {},
+    matchMedia: () => ({ matches: true }),
+  };
+  const frameWin = { MouseEvent, PointerEvent, parent: win };
+  const frameDoc = { defaultView: frameWin, querySelector: (sel) => sel === "#target" ? target : null };
+  const frame = {
+    contentDocument: frameDoc,
+    getBoundingClientRect: () => ({ left: 200, top: 100 }),
+  };
+  frameWin.frameElement = frame;
+  const events = [];
+  let left = -100;
+  let nativeClicks = 0;
+  let disabledByFieldset = false;
+  const target = {
+    localName: "button",
+    ownerDocument: frameDoc,
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({ left, top: 30, width: 80, height: 40 }),
+    matches: (selector) => selector === ":disabled" && disabledByFieldset,
+    scrollIntoView() { left = 20; },
+    focus() { left = 150; },
+    click() { nativeClicks++; },
+    dispatchEvent(event) { events.push(event); return true; },
+  };
+
+  let pointer, mark, handle;
+  function createNode(tag) {
+    const node = {
+      style: {},
+      setAttribute() {},
+      attachShadow: () => ({ append() {} }),
+      append() {},
+      animate: () => ({ cancel() {} }),
+    };
+    if (tag === "svg") pointer = node;
+    if (tag === "span") mark = node;
+    return node;
+  }
+  const doc = {
+    querySelector: (sel) => sel === "#frame" ? frame : null,
+    documentElement: { append() {} },
+    createElement: createNode,
+    createElementNS: (_, tag) => createNode(tag),
+  };
+  loadContent(doc, win, {
+    browser: { runtime: {
+      id: "bridge",
+      onMessage: { addListener: (fn) => { handle = fn; } },
+      connect: () => ({ onDisconnect: { addListener() {} } }),
+    } },
+    MutationObserver: class { observe() {} },
+    setTimeout() {},
+    clearTimeout() {},
+  });
+
+  async function act(action, offsetX, offsetY, showCursor = false) {
+    events.length = 0;
+    const args = { action, selector: "#target", frameSelector: "#frame", offsetX, offsetY };
+    const result = await handle({ op: "act", args, showCursor }, { id: "bridge" });
+    assert.equal(result.ok, true, result.e);
+  }
+
+  await act("dblclick", .25, .75, true);
+  assert.deepEqual(events.map(e => e.type), [
+    "pointerover", "pointerenter", "mouseover", "mouseenter", "pointermove", "mousemove",
+    "pointerdown", "mousedown", "pointerup", "mouseup", "click",
+    "pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick",
+  ]);
+  assert.ok(events.every(e => e.clientX === 40 && e.clientY === 60 && e.view === frameWin));
+  assert.deepEqual(events.filter(e => e.type === "click").map(e => e.detail), [1, 2]);
+  assert.ok(events.filter(e => e.type === "click").every(e => e instanceof PointerEvent));
+  assert.equal(nativeClicks, 0);
+  assert.equal(pointer.style.transform, "translate(245px, 167px)");
+  assert.match(mark.style.cssText, /^left:235px;top:157px;/);
+
+  await act("hover", 0, 1, true);
+  assert.deepEqual(events.map(e => e.type), ["pointerover", "pointerenter", "mouseover", "mouseenter", "pointermove", "mousemove"]);
+  const { clientY } = events[0];
+  assert.ok(clientY > 50 && clientY < 70, `Expected a point inside the lower edge, got ${clientY}`);
+  assert.ok(events.every(e => e.clientX === 20 && e.clientY === clientY));
+  assert.equal(pointer.style.transform, `translate(225px, ${clientY + 107}px)`);
+
+  disabledByFieldset = true;
+  await act("click", .25, .75);
+  assert.equal(events.some(e => e.type === "click"), false);
+  assert.equal(nativeClicks, 0);
+});
+
 test("content: snapshot allowMissing handles absent selectors and rejects inaccessible frames strictly", async () => {
   const win = { innerWidth: 1000, innerHeight: 800, scrollY: 0, location: { href: "https://example.test/" } };
   const body = {
@@ -1508,6 +1606,89 @@ test("content: snapshot allowMissing handles absent selectors and rejects inacce
   const blockedFrame = await handle({ op: "snapshot", args: { frameSelector: "#blocked-frame", selector: ".tree-popup", allowMissing: true } }, { id: "bridge" });
   assert.equal(blockedFrame.ok, false);
   assert.match(blockedFrame.e, /Cannot access frame document for #blocked-frame/);
+});
+
+test("role targets use full names, ignore hidden duplicates and keep text matching separate", () => {
+  const elements = [];
+  const doc = {
+    nodeType: 9, children: elements,
+    querySelectorAll: selector => selector === "iframe, frame" ? [] : elements,
+    getElementById: id => id === "caption" ? { textContent: "Create folder" } : null,
+  };
+  function add(localName, attrs, extra = {}) {
+    const el = {
+      ownerDocument: doc, localName, getAttribute: k => attrs[k] ?? null,
+      hasAttribute: k => Object.hasOwn(attrs, k), checkVisibility: () => true, ...extra,
+    };
+    elements.push(el);
+    return el;
+  }
+  const { resolve, check } = loadContent(doc);
+  const label = `Select folder [42] ${"x".repeat(90)} dashboard`;
+  const button = add("button", { "aria-label": label }, { innerText: "Open" });
+  add("button", { "aria-label": label, "aria-hidden": "true" });
+  add("button", { "aria-label": label }, { checkVisibility: () => false });
+  const input = add("input", {}, { labels: [{ innerText: "Folder\n  name" }] });
+  const create = add("div", { role: "button", "aria-labelledby": "caption" });
+  const custom = add("div", { onclick: "open()" }, { innerText: "Custom action" });
+  assert.equal(resolve({ role: "clickable", name: "Custom" }), custom);
+  assert.equal(check({ role: "clickable", exactName: "Custom action" }), true);
+  const target = { role: "button", name: "Select folder" };
+  assert.equal(resolve(target), button);
+  assert.equal(resolve({ role: "button", exactName: label }), button);
+  assert.equal(resolve({ role: "textbox", exactName: "Folder name" }), input);
+  assert.equal(resolve({ role: "button", name: "Create" }), create);
+  assert.equal(resolve({ selector: "button", exactText: "Open" }), button);
+  assert.throws(() => resolve({ selector: "button", text: "Select folder" }), /No visible/);
+  assert.equal(check(target), true);
+  assert.equal(check({ ...target, gone: true }), false);
+  assert.equal(check({ role: "button", exactName: "Select folder" }), false);
+  add("button", { title: "Select folder: Other" });
+  assert.throws(() => resolve(target), /2 visible elements.*exactName/);
+});
+
+test("role targets respect nested frame ambiguity, scoped URL and outer frame visibility", async () => {
+  const button = () => ({
+    localName: "button", innerText: "Save", getAttribute: () => null, hasAttribute: () => false, offsetWidth: 40,
+  });
+  const doc = (buttons, frames = []) => ({
+    children: [], nodeType: 9, querySelectorAll: css => css === "iframe, frame" ? frames : buttons,
+    querySelector: css => css === "#frame" ? frames[0] : null,
+  });
+  const inner = { contentDocument: doc([button()]), offsetWidth: 100 };
+  const outer = { contentDocument: doc([], [inner]), offsetWidth: 100 };
+  const top = button();
+  const document = doc([top], [outer]);
+  const { resolve, check, handle } = loadContent(document);
+  const target = { role: "button", exactName: "Save" };
+  assert.throws(() => resolve(target), /2 visible elements/);
+  top.offsetWidth = 0;
+  top.offsetHeight = 0;
+  top.getClientRects = () => [];
+  assert.equal(check(target), true);
+
+  const region = { children: [], offsetWidth: 100, matches: () => false, querySelector: () => null,
+    querySelectorAll: css => css.includes("[role]") ? [button()] : [] };
+  outer.contentDocument.querySelector = css => css === "#editor" ? region : null;
+  const poll = async url => (await handle({ op: "check", args: { ...target, scope: "#editor", frameSelector: "#frame", url } }, { id: "bridge" })).v.state;
+  assert.equal(await poll("example.test"), "ready");
+  assert.equal(await poll("/other"), "URL mismatch");
+  outer.checkVisibility = () => false;
+  assert.equal(await poll("example.test"), "missing or hidden");
+  assert.equal(check(target), false);
+});
+
+test("snapshot reports only abnormal document states, independently of refs", async () => {
+  const doc = { visibilityState: "visible", readyState: "complete", documentElement: { scrollHeight: 100 } };
+  const { handle } = loadContent(doc);
+  const snapshot = async () => (await handle({ op: "snapshot", args: {} }, { id: "bridge" })).v;
+  const normal = await snapshot();
+  assert.equal("visibilityState" in normal, false);
+  assert.equal("readyState" in normal, false);
+  doc.visibilityState = "hidden";
+  assert.equal((await snapshot()).visibilityState, "hidden");
+  doc.readyState = "interactive";
+  assert.equal((await snapshot()).readyState, "interactive");
 });
 
 test("content: action text and exactText resolve unique visible targets across shadow roots and frames with strict ambiguity checks", async () => {

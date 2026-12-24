@@ -20,6 +20,11 @@ interface Reply {
   ok: boolean;
   result?: unknown;
   error?: string;
+  code?: "TAB_CLOSED";
+}
+
+export class TabClosedError extends Error {
+  readonly code = "TAB_CLOSED";
 }
 
 interface BridgeEvents {
@@ -323,6 +328,7 @@ export class FirefoxBridge {
       const p = this.#pending.get(msg.id);
       if (!p) continue;
       if (msg.ok) p.resolve(msg.result);
+      else if (msg.code === "TAB_CLOSED") p.reject(new TabClosedError(msg.error));
       else p.reject(new Error(msg.error || "Firefox request failed"));
     }
     if (Buffer.byteLength(this.#buffer, "utf8") > MAX_INCOMING_MESSAGE_BYTES) {

@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { actions, extractProperties, validateSteps } from "../firefox/steps.js";
-import { FirefoxBridge, getSocketDir, ZEN_ADDON_INSTALL } from "./client.ts";
+import { FirefoxBridge, getSocketDir, TabClosedError, ZEN_ADDON_INSTALL } from "./client.ts";
 import { checkActSupport, checkAttributeSupport, checkSaveImageSupport, checkTableResult } from "./arguments.mjs";
 import { writeSavedImage } from "./image-file.mjs";
 import { SnapshotHistory } from "./snapshot-diff.mjs";
@@ -37,6 +37,9 @@ interface PingResult {
   blur?: boolean;
   saveImage?: boolean;
   actionText?: boolean;
+  roleName?: boolean;
+  pointerOffsets?: boolean;
+  delayMs?: boolean;
   userAgent?: string;
 }
 
@@ -49,11 +52,14 @@ interface Snapshot {
   total: number;
   nextOffset: number | null;
   refs: number;
+  visibilityState?: string;
+  readyState?: string;
   scroll: { y: number; height: number; viewport: number };
 }
 
 export interface ActResult {
   steps: string[];
+  code?: "TAB_CLOSED";
   matched?: string;
   error?: string;
   failedStep?: number;
@@ -272,6 +278,11 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     return browserInfo;
   }
 
+  function forgetTab(id: number) {
+    knownTabs.delete(id);
+    if (id === selection.current) selection.replace(undefined);
+  }
+
   async function rpc<T>(b: FirefoxBridge, method: string, params: Record<string, unknown>, signal?: AbortSignal, timeoutMs?: number): Promise<T> {
     assertConnection(b);
     try {
@@ -280,9 +291,8 @@ export default function firefoxExtension(pi: ExtensionAPI) {
       return result;
     } catch (e) {
       const id = params.tabId;
-      if (bridge === b && typeof id === "number" && /No tab with id|Invalid tab ID/i.test(String(e))) {
-        knownTabs.delete(id);
-        if (id === selection.current) selection.replace(undefined);
+      if (bridge === b && typeof id === "number" && e instanceof TabClosedError) {
+        forgetTab(id);
       }
       throw e;
     }
@@ -327,7 +337,8 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     // A page-controlled heading must leave space for the actual snapshot.
     const cleanTitle = sanitizeText(s.title || "").slice(0, 1000);
     const cleanUrl = sanitizeText(s.url || "").slice(0, 4000);
-    return `# ${cleanTitle}\n${cleanUrl}\n(tab ${tabId}; ${range}${more}; ${s.refs} refs; ${scroll})\n\n`;
+    const state = [s.visibilityState, s.readyState].filter(Boolean).join(", ");
+    return `# ${cleanTitle}\n${cleanUrl}\n(tab ${tabId}${state ? `; ${state}` : ""}; ${range}${more}; ${s.refs} refs; ${scroll})\n\n`;
   }
 
   async function setEnabled(on: boolean, ctx: ExtensionContext): Promise<string> {
@@ -646,7 +657,7 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     name: "firefox_act",
     label: "Firefox Act",
     description:
-      "Run one or more UI steps on a Firefox page in order (batch steps like fill→fill→click in one call). Target elements by snapshot `ref` or CSS `selector` (non-wait selector actions also accept `text` or `exactText` to select a unique visible match by element text). " +
+      "Run UI steps in order. Target by snapshot ref, CSS selector (+ text or exactText), or role + name or exactName. Text-filtered and role actions require one visible match. " +
       "Actions: click, dblclick, hover, focus, blur (no scroll or synthetic change), fill (replace text), type (append keystrokes), press (use value, not key: Enter, Tab, Escape, Control+a; defaults to focused element; synthetic Backspace does not natively edit contenteditable), " +
       "select (<select>; value = option text/value), check, uncheck, submit (enclosing form), scroll (up|down|top|bottom|pixels; reuse the returned ref for the same list; atEnd is the current physical end), " +
       "wait (selector/text, gone:true, url, or a final anyOf of named alternatives). For search, fill then wait with scope, changed:true and named results/empty markers. Check matched before continuing. " +
@@ -661,6 +672,12 @@ export default function firefoxExtension(pi: ExtensionAPI) {
             action: z.enum(actions),
             ref: z.number().int().optional(),
             ...waitCondition,
+            role: z.string().optional().describe("Snapshot role, with name or exactName instead of ref/selector. Also for wait, not anyOf."),
+            name: z.string().optional().describe("Case-sensitive substring of the role's name, including aria-label and labels"),
+            exactName: z.string().optional().describe("Full name after collapsing whitespace"),
+            offsetX: z.number().min(0).max(1).optional().describe("click/dblclick/hover: fraction from left, requires offsetY"),
+            offsetY: z.number().min(0).max(1).optional().describe("Fraction from top, requires offsetX"),
+            delayMs: z.number().int().min(0).max(5000).optional().describe("Standalone wait only, no other options"),
             text: z.string().optional().describe("wait: text substring in scope/document; other actions: require selector and match a unique visible element whose normalized text contains this substring"),
             exactText: z.string().optional().describe("wait: exact trimmed visible text; other actions: require selector and match a unique visible element whose normalized text equals this string"),
             scope: z.string().optional().describe("wait: CSS region for text, selectors and all anyOf branches. Put frameSelector on the outer wait."),
@@ -694,10 +711,11 @@ export default function firefoxExtension(pi: ExtensionAPI) {
         }
       }
       const res = await rpc<ActResult>(b, "act", { tabId: id, steps }, signal, waitBudget);
-      selection.setFromTool(id, revision);
+      if (res.code === "TAB_CLOSED") forgetTab(id);
+      else selection.setFromTool(id, revision);
       const lines = res.steps.map((s, i) => `${i + 1}. ${s}`);
-      const failedStep = res.error ? res.failedStep ?? res.steps.length + 1 : undefined;
-      if (res.error) lines.unshift(`failedStep: ${failedStep}. ${res.error}\nCheck the page before retrying. Completed steps:`);
+      const failedStep = res.failedStep ?? (res.error && !res.code ? res.steps.length + 1 : undefined);
+      if (failedStep) lines.unshift(`failedStep: ${failedStep}. ${res.error}\nCheck the page before retrying. Completed steps:`);
       if (res.tabError) lines.push(`Tab unavailable: ${res.tabError}`);
       let body = lines.join("\n");
       if (params.snapshot && !res.tabError) {
@@ -713,7 +731,7 @@ export default function firefoxExtension(pi: ExtensionAPI) {
         const cleanUrl = sanitizeText(res.tab.url || "");
         body += `\nnow: ${JSON.stringify(cleanTitle)} ${cleanUrl}`;
       }
-      return text(body, { tabId: id, steps: res.steps, failedStep, error: res.error ?? null, matched: res.matched, scrolls: res.scrolls });
+      return text(body, { tabId: id, steps: res.steps, failedStep, code: res.code, error: res.error ?? null, matched: res.matched, scrolls: res.scrolls });
     },
   });
 

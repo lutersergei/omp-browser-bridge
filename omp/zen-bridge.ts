@@ -2,7 +2,7 @@
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { FirefoxBridge } from "./client.ts";
+import { FirefoxBridge, TabClosedError } from "./client.ts";
 import { actions } from "../firefox/steps.js";
 import { checkActSupport, checkAttributeSupport, checkSaveImageSupport, checkTableResult, validateOptions } from "./arguments.mjs";
 import { writeSavedImage } from "./image-file.mjs";
@@ -31,14 +31,13 @@ const extractHelp = `zen-bridge extract HANDLE JSON | -
 const actHelp = `zen-bridge act HANDLE JSON | -
   {"steps":[{"action":"click","ref":3},{"action":"wait","selector":"[role=status]","exactText":"Saved","timeoutMs":5000}],"diff":{"selector":"main"}}
   steps: nonempty array. Actions: ${actions.join(", ")}.
-  Target by ref from snapshot or CSS selector (optional frameSelector).
-  Text targeting (status.actionText): non-wait actions with selector accept
-    either text (case-sensitive substring) or exactText (case-sensitive exact
-    match after whitespace collapse/trim), without ref. Filters to visible
-    matches across shadow roots and visible frames and fails on 0 or 2+ matches
-    (including nested matches). Unlike wait (where text searches the document
-    or scope), action text matches the target element's own text. For CDK/portal
-    dropdowns attached outside a popup, scope the selector to the overlay container.
+  Target: ref from snapshot, CSS selector (+ text/exactText for actions), or
+    role + name/exactName (also wait, not anyOf). Optional frameSelector.
+    Text = element text; name includes aria-label and labels. Case-sensitive
+    substring or exact after normalizing whitespace. Actions require a unique
+    visible match across shadow roots and visible same-origin frames.
+  click/dblclick/hover: offsetX + offsetY fractions from top left (0..1).
+  {"action":"wait","delayMs":400} pauses 0..5000 ms; no other fields.
   fill: replace text; type: append; select: option text/value. Supply value.
     To clear a field explicitly pass "value":"" with fill.
   blur: remove focus from the target element without scrolling or synthetic change.
@@ -102,7 +101,7 @@ object or '-' for stdin. Output is JSON. Failed actions exit nonzero; do not ret
              {"kind":"items","selector":".card","fields":{"text":":scope","url":{"selector":"a","attr":"href"},"w":{"selector":"img","prop":"naturalWidth"}}}
   act        {"steps":[{"action":"click","ref":3},{"action":"wait","selector":"[role=status]","exactText":"Saved"}],"diff":{"selector":"main"}}
              Actions: ${actions.join(", ")}.
-             ref or selector (+frameSelector; +text/exactText for unique visible target, status.actionText); fill/type/select/scroll use value; upload uses files.
+             ref, selector (+text/exactText), or role + name/exactName; pointer offsets and wait.delayMs: see act --help.
              press: {"action":"press","value":"Backspace"} (not "key"); synthetic, no native contenteditable edits.
              wait: selector, frameSelector, text, url, gone, exactText, exactValue, image:"decoded" (+previousSrc), timeoutMs
              Final wait: anyOf with named conditions returns matched. See act --help.
@@ -138,6 +137,9 @@ type Info = {
   blur?: boolean;
   saveImage?: boolean;
   actionText?: boolean;
+  roleName?: boolean;
+  pointerOffsets?: boolean;
+  delayMs?: boolean;
 };
 type Params = Record<string, unknown>;
 type Step = { action: string; files?: string[]; timeoutMs?: number };
@@ -198,6 +200,7 @@ async function execute(bridge: FirefoxBridge, cmd: string, arg: string, p: Param
     extractAttributes: !!info.extractAttributes, extractProperties: !!info.extractProperties,
     imageWait: !!info.imageWait, screenshotMetadata: !!info.screenshotMetadata,
     blur: !!info.blur, saveImage: !!info.saveImage, actionText: !!info.actionText,
+    roleName: !!info.roleName, pointerOffsets: !!info.pointerOffsets, delayMs: !!info.delayMs,
   };
   if (cmd === "open") return describe(info, await bridge.call<Tab>("tabs", { action: "open", url: webUrl(arg) }));
   if (cmd === "find") {
@@ -230,7 +233,7 @@ async function execute(bridge: FirefoxBridge, cmd: string, arg: string, p: Param
     const result = await bridge.call<ActResult>("act", { tabId, steps, timeoutMs: p.timeoutMs }, { timeoutMs: actBudget });
     if (result.error) {
       // Older add-ons return the completed prefix without a separate step number.
-      result.failedStep ??= result.steps.length + 1;
+      if (!result.code) result.failedStep ??= result.steps.length + 1;
       return result;
     }
     if (!actDiff) return result;
@@ -304,6 +307,7 @@ async function main() {
 }
 
 main().catch(e => {
-  console.error(JSON.stringify({ error: e instanceof Error ? e.message : String(e) }));
+  const error = e instanceof Error ? e.message : String(e);
+  console.error(JSON.stringify({ error, code: e instanceof TabClosedError ? e.code : undefined }));
   process.exitCode = 1;
 });

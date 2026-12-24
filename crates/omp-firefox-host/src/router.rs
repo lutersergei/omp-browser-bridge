@@ -97,7 +97,10 @@ impl Router {
         let sessions: Vec<_> = sessions.into_iter()
             .map(|(id, label)| json!({ "id": id, "label": label }))
             .collect();
-        let msg = json!({ "type": "clients", "count": self.clients.len(), "sessions": sessions });
+        let msg = json!({
+            "type": "clients", "count": self.clients.len(),
+            "clientIds": self.clients.keys().collect::<Vec<_>>(), "sessions": sessions
+        });
         let _ = self.stdout_tx.send(msg.to_string().into_bytes()).await;
     }
 
