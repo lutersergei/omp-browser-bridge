@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>Drive your installed Firefox from the omp coding agent through a secure local native messaging bridge.</strong>
+  <strong>Drive your installed Zen or Firefox browser from AI coding agents (CLI, OMP, Claude, Codex, AGY) through a secure local native messaging bridge.</strong>
 </p>
 
 <p align="center">
@@ -14,7 +14,7 @@
 
 ---
 
-OMP Browser Bridge links the [`omp` coding agent](https://github.com/can1357/oh-my-pi) (`oh-my-pi`) directly to your everyday Firefox browser. Instead of spinning up headless browsers with fresh cookies and empty sessions, `omp` can inspect web pages, debug frontend state, fill forms, and capture visual snapshots directly in your real, logged-in browser.
+Zen Bridge (`omp-browser-bridge`) links AI coding agents with shell access (`zen-bridge` CLI for AGY, Claude Code, Codex, T3 Code, and others) as well as the [`omp` coding agent](https://github.com/can1357/oh-my-pi) (`oh-my-pi`) directly to your everyday Zen or Firefox browser. Instead of spinning up headless browsers with fresh cookies and empty sessions, agents can inspect web pages, debug frontend state, fill forms, download exports, and capture visual snapshots directly in your real, logged-in browser.
 
 ## What It Does
 
@@ -126,7 +126,7 @@ When enabled, the following tools become active in `omp`:
 | `firefox_eval` | `exec`<br>*(Requires popup opt-in)* | Execute async JavaScript within content script scope (`document`, `window`, and `page` = `window.wrappedJSObject` available). Disabled until "Allow page JavaScript" is toggled in the popup. |
 | `firefox_screenshot` | `read` (agent tabs)<br>`exec` (user tabs) | Capture the viewport, full page, or an element without moving the page (clips to nested scrollports and reports `clipped`, `elementRect`, `format`, `quality`, `scale`). |
 | `firefox_extract` | Same as reading the tab | Read a table (`kind:"table", selector:"article table", tableIndex:1` for the second match). Reports `matchedTables` and zero-based `tableIndex` (default 0); `offset` pages rows within that table. `kind:"items"` accepts text selectors (`:scope` or `""` for the item itself), raw attribute fields (`{attr}`), and read-only element metrics (`{prop}`: `naturalWidth`, `naturalHeight`, `complete`, `currentSrc`, `rectWidth`, `rectHeight`). Missing fields or inapplicable image metrics are `null`. |
-| `firefox_download` | `exec` | Click a download link or SPA export button by `ref` or `selector` and confirm the local path, size, status and `mimeType`. Supports HTTP(S) links (with optional `expectedUrl`) and SPA `blob:`/`data:` buttons without `href` (`status.spaDownload`): attached `blob:`/`data:` clicks are captured via page-context `content.fetch()` and saved with `saveAs: false` (bypassing `browser.download.useDownloadDir = false`), while detached links and server downloads fall back to origin/referrer-matched `downloads.onCreated` (which may still prompt when `useDownloadDir = false`). Do not retry the click automatically. |
+| `firefox_download` | `exec` | Click a download link or SPA export button by `ref` or `selector` and confirm the local path, size, status and `mimeType`. Supports HTTP(S) links (with optional `expectedUrl`) and SPA `blob:`/`data:` buttons without `href` (`status.spaDownload`): attached same-origin `blob:`/`data:` clicks are captured locally (using content-script `fetch()` for verified same-origin `blob:` URLs so strict page CSP `connect-src` does not block them) and saved with `saveAs: false` (bypassing `browser.download.useDownloadDir = false`), while detached links and server downloads fall back to origin/referrer-matched `downloads.onCreated` (which may still prompt when `useDownloadDir = false`). Do not retry the click automatically. |
 | `firefox_save_image` | `exec` | Save the underlying JPEG, PNG, or WebP resource of a visible loaded HTML `<img>` (up to 16 MiB) to a private temporary file (`0600`) without re-encoding or loading image bytes into LLM context. Uses page-context `content.fetch()` for `blob:`, same-origin HTTP(S), and anonymous cross-origin CORS HTTP(S), plus local base64 decoding for `data:`. Does not support `<canvas>`. |
 
 ### Aiming at charts and finding labelled controls (0.3.8+)

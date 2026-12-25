@@ -1,7 +1,7 @@
 {
   "name": "omp-browser-bridge",
-  "version": "0.3.9",
-  "description": "Drive your installed Firefox from the omp coding agent via WebExtension and native messaging bridge",
+  "version": "0.3.10",
+  "description": "Drive your installed Zen or Firefox browser from AI coding agents (zen-bridge CLI, OMP, Claude, Codex, AGY) via WebExtension and native messaging bridge",
   "type": "module",
   "license": "MIT",
   "repository": {

@@ -79,18 +79,18 @@ function renderStatus(state) {
   } else if (state.paused) {
     statusCard.classList.add("status-state-paused");
     statusTitle.textContent = "Agent control paused";
-    statusDesc.textContent = "Incoming actions from omp will be rejected.";
+    statusDesc.textContent = "Incoming actions from agents will be rejected.";
     setupHint.hidden = true;
   } else if (state.clients > 0) {
     statusCard.classList.add("status-state-connected");
     const count = state.clients;
     statusTitle.textContent = `Connected (${count} active session${count > 1 ? "s" : ""})`;
-    statusDesc.textContent = "Active and receiving commands from omp.";
+    statusDesc.textContent = "Active and receiving commands from agents.";
     setupHint.hidden = true;
   } else {
     statusCard.classList.add("status-state-idle");
     statusTitle.textContent = "Host running, no session";
-    statusDesc.textContent = "Native host is running. Start an omp session to connect.";
+    statusDesc.textContent = "Native host is running. Start an agent session or run zen-bridge to connect.";
     setupHint.hidden = true;
   }
 
@@ -98,8 +98,8 @@ function renderStatus(state) {
   pauseToggle.checked = isEnabled;
   pauseToggle.setAttribute("aria-checked", String(isEnabled));
   pauseSubtext.textContent = isEnabled
-    ? "Active — omp can inspect and drive tabs"
-    : "Paused — omp requests are blocked";
+    ? "Active - agents can inspect and drive tabs"
+    : "Paused - agent requests are blocked";
 
   if (evalToggle) {
     const isEvalAllowed = !!state.allowEval;
@@ -144,7 +144,7 @@ function renderHandoff() {
   handoffDestination.hidden = !requireChoice || !sessions.length;
   const tabReady = Number.isInteger(handoffTab?.id) && !handoffTab.url?.startsWith("moz-extension://");
   const hint = paused ? "Resume agent control to send this tab."
-    : !sessions.length ? clients ? "No session can receive this tab. Update OMP and reconnect." : "Run /firefox on in OMP to connect a session."
+    : !sessions.length ? clients ? "No session can receive this tab. Update your client and reconnect." : "Run zen-bridge receive or /firefox on in OMP to connect a session."
     : handoffTab === undefined ? "Finding the current tab…"
     : !tabReady ? "Open this popup on the tab you want to send."
     : !requireChoice ? `Session: ${sessions[0].label}`

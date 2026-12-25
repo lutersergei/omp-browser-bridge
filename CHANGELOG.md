@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.10] - 2026-12-25
+
+### Fixed
+- Fix `spaDownload` failing with `NetworkError when attempting to fetch resource.` on sites with strict CSP `connect-src` without `blob:` (e.g. `portal.nousresearch.com`). After strictly verifying `parsed.protocol === "blob:"` and `blobOrigin === docOrigin` (rejecting opaque origins), read the in-memory same-origin `blob:` payload via content-script `fetch()` instead of page-compartment `content.fetch()` before synchronous `URL.revokeObjectURL()` runs. HTTP(S) requests are never made from extension scope, and `save-image` remains strictly on `content.fetch()`.
+- Clarify in `zen-bridge --help` and `act --help` that `wait.text` matches visible `textContent` only and `role` + `name`/`exactName` should be used for `aria-label` icon buttons.
+
+### Changed
+- Update human-facing copy in `firefox/manifest.json`, popup UI, `background.js` messages, `package.json`, `README.md`, and `SKILL.md` to reflect multi-agent usage (`Zen Bridge` / AI coding agents via `zen-bridge` CLI, OMP, Claude, Codex, AGY) while keeping all technical identifiers stable (`omp-zen-bridge@lutersergei`, `omp_firefox`, `~/.omp/firefox`).
+- Use `ZEN_BRIDGE_AGENT` (default `CLI`) instead of a hardcoded `AGY:` prefix for `zen-bridge receive` session labels.
+
 ## [0.3.9] - 2026-12-25
 
 ### Added

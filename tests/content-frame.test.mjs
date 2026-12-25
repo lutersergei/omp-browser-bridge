@@ -2085,6 +2085,110 @@ test("content: clickDownload captures synchronous SPA blob: and data: anchor cli
   assert.equal(new TextDecoder().decode(dataRes.v.captured.bytes), "day,cost\n1,2");
 });
 
+test("content: clickDownload uses content-script fetch for same-origin blob: under strict CSP and skips cross-origin blob:", async () => {
+  const clickListeners = new Set();
+  const win = {
+    scrollX: 0,
+    scrollY: 0,
+    innerWidth: 1024,
+    innerHeight: 768,
+    location: { origin: "https://portal.example.test", href: "https://portal.example.test/usage" },
+    getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+    MouseEvent: class MouseEvent { constructor(type, opts) { this.type = type; Object.assign(this, opts); } },
+    PointerEvent: class PointerEvent { constructor(type, opts) { this.type = type; Object.assign(this, opts); } },
+  };
+  let activeHref = "blob:https://portal.example.test/csp-1";
+  let prevented = false;
+  const anchor = {
+    nodeType: 1,
+    localName: "a",
+    isConnected: true,
+    matches: (sel) => sel.includes("a[href]"),
+    closest: (sel) => (sel.includes("a[href]") ? anchor : null),
+    getAttribute: (name) => (name === "href" ? activeHref : name === "download" ? "usage.csv" : null),
+  };
+  const btn = {
+    nodeType: 1,
+    localName: "button",
+    isConnected: true,
+    matches: () => false,
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 30 }),
+    scrollIntoView() {},
+    focus() {},
+    dispatchEvent() {},
+    click() {
+      for (const fn of [...clickListeners]) {
+        fn({ target: anchor, preventDefault: () => { prevented = true; } });
+      }
+    },
+  };
+  const doc = {
+    nodeType: 9,
+    URL: "https://portal.example.test/usage",
+    baseURI: "https://portal.example.test/usage",
+    location: { origin: "https://portal.example.test", href: "https://portal.example.test/usage" },
+    defaultView: win,
+    children: [],
+    addEventListener(type, fn, capture) { if (type === "click" && capture) clickListeners.add(fn); },
+    removeEventListener(type, fn, capture) { if (type === "click" && capture) clickListeners.delete(fn); },
+    querySelector: (sel) => (sel === "#btn" ? btn : null),
+    querySelectorAll: (sel) => (sel === "#btn" ? [btn] : []),
+  };
+  btn.ownerDocument = doc;
+  const extFetchCalls = [];
+  const pageFetchCalls = [];
+  const { handle } = loadContent(doc, win, {
+    AbortController,
+    TextEncoder,
+    setTimeout,
+    clearTimeout,
+    location: { origin: "https://portal.example.test", href: "https://portal.example.test/usage" },
+    async fetch(url) {
+      extFetchCalls.push(url);
+      const data = new TextEncoder().encode("ok,1\n");
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (h) => (h.toLowerCase() === "content-type" ? "text/csv" : null) },
+        arrayBuffer: async () => data.buffer,
+      };
+    },
+    content: {
+      async fetch(url) {
+        pageFetchCalls.push(url);
+        throw new Error("NetworkError when attempting to fetch resource.");
+      },
+    },
+  });
+
+  // 1. Same-origin blob: uses content-script fetch and bypasses blocked content.fetch.
+  const okRes = await handle(
+    { op: "clickDownload", args: { selector: "#btn", requestId: "csp-1", deadlineAt: Date.now() + 5000 } },
+    { id: "bridge" },
+  );
+  assert.equal(okRes.ok, true, okRes.e);
+  assert.equal(prevented, true);
+  assert.deepEqual(extFetchCalls, ["blob:https://portal.example.test/csp-1"]);
+  assert.deepEqual(pageFetchCalls, []);
+  assert.equal(new TextDecoder().decode(okRes.v.captured.bytes), "ok,1\n");
+
+  // 2. Cross-origin blob: is rejected (neither fetch called, default not prevented).
+  prevented = false;
+  extFetchCalls.length = 0;
+  activeHref = "blob:https://evil.example.test/x-1";
+  const skipRes = await handle(
+    { op: "clickDownload", args: { selector: "#btn", requestId: "csp-2", deadlineAt: Date.now() + 5000 } },
+    { id: "bridge" },
+  );
+  assert.equal(skipRes.ok, true, skipRes.e);
+  assert.equal(prevented, false);
+  assert.deepEqual(extFetchCalls, []);
+  assert.deepEqual(pageFetchCalls, []);
+  assert.equal(skipRes.v.captured, undefined);
+  await handle({ op: "abortDownload", args: { requestId: "csp-2" } }, { id: "bridge" });
+});
+
 test("content: snapshot with selector and includePopovers appends visible portal listbox/dialog outside selector", async () => {
   const makeEl = (tag, { id = "", role = null, text = "", visible = true, attrs = {}, children = [] } = {}) => {
     const el = {

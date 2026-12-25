@@ -1427,19 +1427,21 @@
         }),
       };
     }
-    // Strictly require same-origin blob: URL and page-context content.fetch (never privileged extension fetch).
+    // Strictly require same-origin blob: URL (zero network, no cookies, no redirects).
+    // Read via content-script fetch so strict page CSP connect-src without blob: cannot block it
+    // before synchronous URL.revokeObjectURL() runs. HTTP(S) is never fetched here.
     const docOrigin = doc.location?.origin || location.origin;
     let blobOrigin = null;
     try {
       blobOrigin = new URL(parsed.href.slice(5)).origin;
     } catch {}
     if (!docOrigin || docOrigin === "null" || !blobOrigin || blobOrigin !== docOrigin) return null;
-    const pageFetch = typeof content !== "undefined" && typeof content?.fetch === "function"
-      ? content.fetch.bind(content)
-      : null;
-    if (!pageFetch) return null;
+    const blobFetch = typeof fetch === "function"
+      ? fetch.bind(globalThis)
+      : (typeof content !== "undefined" && typeof content?.fetch === "function" ? content.fetch.bind(content) : null);
+    if (!blobFetch) return null;
     // Start fetch synchronously inside the click handler before page code can call URL.revokeObjectURL().
-    const responsePromise = pageFetch(parsed.href, { signal: controller.signal });
+    const responsePromise = blobFetch(parsed.href, { signal: controller.signal });
     return {
       promise: (async () => {
         const response = await responsePromise;

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>OMP Browser Bridge</title>
+  <title>Zen Bridge</title>
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
@@ -11,7 +11,7 @@
     <header class="header">
       <div class="brand">
         <img class="brand-icon" src="../icons/icon.svg" alt="" width="20" height="20">
-        <h1 class="brand-title">OMP Browser Bridge</h1>
+        <h1 class="brand-title">Zen Bridge</h1>
       </div>
       <span class="version-badge" id="version" aria-label="Version">v0.2.0</span>
     </header>
@@ -29,7 +29,9 @@
           <div class="setup-hint-cmd">
             <span>Run</span>
             <code>/firefox setup</code>
-            <span>in omp</span>
+            <span>in OMP (or</span>
+            <code>npm run install-host</code>
+            <span>)</span>
           </div>
           <a class="setup-link" id="setup-doc-link" href="https://github.com/lutersergei/omp-browser-bridge/tree/feat/zen-workflows#setup" target="_blank" rel="noopener">
             Setup guide ↗
@@ -52,7 +54,7 @@
       <section class="control-row">
         <div class="control-text">
           <label class="control-label" id="pause-toggle-label" for="pause-toggle">Agent Control</label>
-          <span class="control-subtext" id="pause-toggle-subtext">Active — omp can inspect and drive tabs</span>
+          <span class="control-subtext" id="pause-toggle-subtext">Active - agents can inspect and drive tabs</span>
         </div>
         <label class="switch" title="Toggle agent control">
           <input type="checkbox" id="pause-toggle" role="switch" aria-labelledby="pause-toggle-label" checked>
@@ -75,7 +77,7 @@
       <section class="control-row">
         <div class="control-text">
           <label class="control-label" id="eval-toggle-label" for="eval-toggle">Allow page JavaScript</label>
-          <span class="control-subtext" id="eval-toggle-subtext">Lets omp run custom JavaScript in pages (firefox_eval). Off by default.</span>
+          <span class="control-subtext" id="eval-toggle-subtext">Lets agents run custom JavaScript in pages (eval / firefox_eval). Off by default.</span>
         </div>
         <label class="switch" title="Toggle page JavaScript execution">
           <input type="checkbox" id="eval-toggle" role="switch" aria-labelledby="eval-toggle-label">
@@ -105,7 +107,7 @@
           <button type="button" class="btn-action danger" id="close-tabs-btn" disabled>Close agent tabs</button>
         </div>
         <ul class="tab-list" id="tab-list" role="list"></ul>
-        <div class="empty-state" id="tabs-empty">No tabs managed by omp</div>
+        <div class="empty-state" id="tabs-empty">No tabs managed by agents</div>
       </section>
 
       <!-- Recent Activity -->

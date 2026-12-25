@@ -51,8 +51,9 @@ const actHelp = `zen-bridge act HANDLE JSON | -
     If settled is false, check the rows again before advancing.
   upload: files is a list of local paths, up to 50 MB per step.
   wait: selector (any visible match; gone:true waits until all matches are absent),
-    text (document substring unless scope is set; scope to the target list/panel,
-    not broad "main"), url (substring), frameSelector, timeoutMs (default 10000).
+    text (visible textContent substring only; does NOT match aria-label - use
+    role + name/exactName for icon buttons), url (substring), frameSelector,
+    timeoutMs (default 10000).
     For exact matches use selector and either exactText (trimmed visible text of
     any matching element) or exactValue (including ""); omit text and gone.
     Note: loaded:true on open/navigate means document complete, not SPA UI ready;
@@ -105,7 +106,7 @@ object or '-' for stdin. Output is JSON. Failed actions exit nonzero; do not ret
              Actions: ${actions.join(", ")}.
              ref, selector (+text/exactText), or role + name/exactName; pointer offsets and wait.delayMs: see act --help.
              press: {"action":"press","value":"Backspace"} (not "key"); synthetic, no native contenteditable edits.
-             wait: selector, frameSelector, text, url, gone, exactText, exactValue, image:"decoded" (+previousSrc), timeoutMs
+             wait: selector, frameSelector, text (visible text only), role+name (aria-label), url, gone, exactText, exactValue, image:"decoded" (+previousSrc), timeoutMs
              Final wait: anyOf with named conditions returns matched. See act --help.
   download   {"selector":"a[download]"}  or {"ref":44} for SPA buttons without href
              Supports HTTP(S) links (optional expectedUrl) and SPA blob:/data: buttons
@@ -123,7 +124,8 @@ object or '-' for stdin. Output is JSON. Failed actions exit nonzero; do not ret
              Returns {"path":"...","rect":...,"format":...,"scale":...} (+elementRect, clipped for elements; quality for JPEG).
   navigate   {"url":"https://example.org/"}  (or action: back, forward, reload)
   eval       {"code":"return document.title"}  (requires browser opt-in)
-receive waits up to 120 seconds for Send current tab. To compare a region before
+receive waits up to 120 seconds for Send current tab (set ZEN_BRIDGE_AGENT to
+customize the popup label prefix, default CLI). To compare a region before
 and after an action, include diff:{} or diff:{selector:...} in act.
 Details: zen-bridge act --help | zen-bridge extract --help`;
 
@@ -184,7 +186,8 @@ async function receive(label: string) {
   try {
     const info = await bridge.call<Info>("ping", {});
     if (!info.tabHandoff || info.paused) throw new Error("Enable handoff and resume agent control in Zen");
-    const name = `AGY: ${Array.from(label.replace(/[\x00-\x1f]/g, " ")).slice(0, 80).join("")} (PID ${process.pid})`;
+    const agentPrefix = Array.from((process.env.ZEN_BRIDGE_AGENT || "CLI").replace(/[\x00-\x1f]/g, " ").trim()).slice(0, 24).join("") || "CLI";
+    const name = `${agentPrefix}: ${Array.from(label.replace(/[\x00-\x1f]/g, " ")).slice(0, 80).join("")} (PID ${process.pid})`;
     await bridge.call("registerSession", { label: name });
     console.error(`Zen: select ${name} and click Send current tab`);
     const id = await tab.promise;

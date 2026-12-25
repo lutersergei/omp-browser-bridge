@@ -26,7 +26,7 @@ browser.runtime.onConnect.addListener((connection) => {
   connection.onDisconnect.addListener(() => cursorPorts.delete(connection));
 });
 const browserSession = typeof crypto.randomUUID === "function" ? crypto.randomUUID() : String(Date.now());
-const PAUSE_ERROR = "The user paused agent control in Firefox (OMP Browser Bridge popup or Alt+Shift+O). Ask them to resume it.";
+const PAUSE_ERROR = "The user paused agent control in the browser (Zen Bridge popup or Alt+Shift+O). Ask them to resume it.";
 const SAVE_IMAGE_MAX_BYTES = 16 * 1024 * 1024;
 const SAVE_IMAGE_MAX_BASE64 = Math.ceil(SAVE_IMAGE_MAX_BYTES / 3) * 4;
 let hostConnected = false;
@@ -130,12 +130,12 @@ function updateBadge() {
   browser.browserAction.setBadgeText({ text });
   browser.browserAction.setBadgeBackgroundColor({ color: paused ? "#D97706" : "#7C3AED" });
   const title = !hostConnected
-    ? "OMP Browser Bridge: native host not connected"
+    ? "Zen Bridge: native host not connected"
     : paused
-      ? "OMP Browser Bridge: paused"
+      ? "Zen Bridge: paused"
       : clients
-        ? `OMP Browser Bridge: controlling (${clients} session${clients > 1 ? "s" : ""})`
-        : "OMP Browser Bridge: idle";
+        ? `Zen Bridge: controlling (${clients} session${clients > 1 ? "s" : ""})`
+        : "Zen Bridge: idle";
   browser.browserAction.setTitle({ title });
 }
 
@@ -1179,7 +1179,7 @@ const methods = {
 
   async eval({ tabId, code, args = [], frameSelector, timeoutMs = 15000 }) {
     if (!allowEval) {
-      throw new Error('firefox_eval is disabled. Ask the user to turn on "Allow page JavaScript" in the OMP Browser Bridge popup in Firefox.');
+      throw new Error('firefox_eval is disabled. Ask the user to turn on "Allow page JavaScript" in the Zen Bridge popup in the browser.');
     }
     return executeEval(tabId, code, args, frameSelector, timeoutMs);
   },

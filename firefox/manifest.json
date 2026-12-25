@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "OMP Bridge for Zen (lutersergei)",
-  "version": "0.3.9",
-  "description": "Lets the omp coding agent browse in this browser through native messaging.",
+  "version": "0.3.10",
+  "description": "Lets AI coding agents (CLI, OMP, Claude, Codex, AGY) browse in Zen and Firefox through native messaging.",
   "author": "Omair Ahmed, fork by lutersergei",
   "homepage_url": "https://github.com/lutersergei/omp-browser-bridge/tree/feat/zen-workflows",
   "browser_specific_settings": {
@@ -46,7 +46,7 @@
       "suggested_key": {
         "default": "Alt+Shift+O"
       },
-      "description": "Toggle pause for OMP agent control"
+      "description": "Toggle pause for AI agent control"
     }
   }
 }
