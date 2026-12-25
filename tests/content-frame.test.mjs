@@ -506,9 +506,9 @@ test("content: a download link with an empty href resolves against the document 
     click() { clicks++; },
   };
   document.querySelector = () => link;
-  const { handle } = loadContent(document, window, { PointerEvent });
-  const download = () => handle({
-    op: "clickDownload", args: { selector: "#download", deadlineAt: Number.MAX_SAFE_INTEGER },
+  const { handle } = loadContent(document, window, { PointerEvent, AbortController, setTimeout, clearTimeout });
+  const download = (extra = {}) => handle({
+    op: "clickDownload", args: { selector: "#download", deadlineAt: Date.now() + 5000, ...extra },
   }, { id: "bridge" });
   const linked = await download();
   assert.equal(linked.ok, true, linked.e);
@@ -516,9 +516,17 @@ test("content: a download link with an empty href resolves against the document 
   assert.equal(linked.v.expectedUrl, "https://example.test/files/report?last=1");
   assert.equal(clicks, 1);
 
+  // A button without href is now allowed (SPA download mode with expectedUrl: null).
   href = null;
-  assert.match((await download()).e, /Provide expectedUrl/);
-  assert.equal(clicks, 1);
+  const button = await download({ requestId: "req-btn" });
+  assert.equal(button.ok, true, button.e);
+  assert.equal(button.v.expectedUrl, null);
+  assert.equal(clicks, 2);
+
+  // Explicit non-HTTP(S) expectedUrl is still rejected.
+  assert.match((await download({ expectedUrl: "ftp://example.test/file.csv" })).e, /only confirm HTTP\(S\) download links/);
+  assert.equal(clicks, 2);
+  await handle({ op: "abortDownload", args: { requestId: "req-btn" } }, { id: "bridge" });
 });
 
 test("content: rectOf accumulates enclosing iframe bounding rects and border/padding", () => {
@@ -1945,4 +1953,221 @@ test("content: wait selector checks all visible matches for exactText, exactValu
   const pwdRes = await handle({ op: "check", args: { selector: "input", exactValue: "other" } }, { id: "bridge" });
   assert.equal(pwdRes.ok, false);
   assert.match(pwdRes.e, /Cannot inspect password values/);
+});
+
+test("content: clickDownload captures synchronous SPA blob: and data: anchor clicks via content.fetch", async () => {
+  const clickListeners = new Set();
+  const win = {
+    scrollX: 0,
+    scrollY: 0,
+    innerWidth: 1024,
+    innerHeight: 768,
+    location: { origin: "https://portal.example.test", href: "https://portal.example.test/usage" },
+    getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+    MouseEvent: class MouseEvent { constructor(type, opts) { this.type = type; Object.assign(this, opts); } },
+    PointerEvent: class PointerEvent { constructor(type, opts) { this.type = type; Object.assign(this, opts); } },
+  };
+  let prevented = false;
+  const blobAnchor = {
+    nodeType: 1,
+    localName: "a",
+    isConnected: true,
+    matches: (sel) => sel.includes("a[href]"),
+    closest: (sel) => (sel.includes("a[href]") ? blobAnchor : null),
+    getAttribute: (name) => (name === "href" ? "blob:https://portal.example.test/csv-1" : name === "download" ? "usage.csv" : null),
+  };
+  const dataAnchor = {
+    nodeType: 1,
+    localName: "a",
+    isConnected: true,
+    matches: (sel) => sel.includes("a[href]"),
+    closest: (sel) => (sel.includes("a[href]") ? dataAnchor : null),
+    getAttribute: (name) => (name === "href" ? "data:text/csv;charset=utf-8,day%2Ccost%0A1%2C2" : name === "download" ? "data-usage.csv" : null),
+    getBoundingClientRect: () => ({ left: 10, top: 10, width: 80, height: 20 }),
+    scrollIntoView() {},
+    focus() {},
+    dispatchEvent() {},
+    click() {
+      for (const fn of [...clickListeners]) {
+        fn({ target: dataAnchor, preventDefault: () => { prevented = true; } });
+      }
+    },
+  };
+  const exportBtn = {
+    nodeType: 1,
+    localName: "button",
+    isConnected: true,
+    matches: () => false,
+    getAttribute: () => null,
+    getRootNode: () => doc,
+    getBoundingClientRect: () => ({ left: 10, top: 10, width: 120, height: 32 }),
+    scrollIntoView() {},
+    focus() {},
+    dispatchEvent() {},
+    click() {
+      // Simulate SPA button creating an attached <a href="blob:..." download> and clicking it.
+      for (const fn of [...clickListeners]) {
+        fn({ target: blobAnchor, preventDefault: () => { prevented = true; } });
+      }
+    },
+  };
+  const doc = {
+    nodeType: 9,
+    URL: "https://portal.example.test/usage",
+    baseURI: "https://portal.example.test/usage",
+    location: { origin: "https://portal.example.test", href: "https://portal.example.test/usage" },
+    defaultView: win,
+    children: [],
+    addEventListener(type, fn, capture) { if (type === "click" && capture) clickListeners.add(fn); },
+    removeEventListener(type, fn, capture) { if (type === "click" && capture) clickListeners.delete(fn); },
+    querySelector(sel) {
+      if (sel === "#export-btn") return exportBtn;
+      if (sel === "#data-link") return dataAnchor;
+      return null;
+    },
+    querySelectorAll(sel) {
+      const m = this.querySelector(sel);
+      return m ? [m] : [];
+    },
+  };
+  exportBtn.ownerDocument = doc;
+  dataAnchor.ownerDocument = doc;
+
+  const fetchCalls = [];
+  const contentGlobal = {
+    async fetch(url) {
+      fetchCalls.push(url);
+      const data = new TextEncoder().encode("date,tokens\n2026-12-25,42\n");
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (h) => (h.toLowerCase() === "content-type" ? "text/csv; charset=utf-8" : null) },
+        arrayBuffer: async () => data.buffer,
+      };
+    },
+  };
+
+  const { handle } = loadContent(doc, win, {
+    content: contentGlobal,
+    AbortController,
+    TextEncoder,
+    setTimeout,
+    clearTimeout,
+    location: { origin: "https://portal.example.test", href: "https://portal.example.test/usage" },
+  });
+
+  // 1. SPA button triggering blob: anchor click without expectedUrl
+  const res = await handle(
+    { op: "clickDownload", args: { selector: "#export-btn", requestId: "req-1", deadlineAt: Date.now() + 5000 } },
+    { id: "bridge" },
+  );
+  assert.equal(res.ok, true, res.e);
+  assert.equal(prevented, true);
+  assert.deepEqual(fetchCalls, ["blob:https://portal.example.test/csv-1"]);
+  assert.equal(res.v.expectedUrl, null);
+  assert.equal(res.v.captured.filename, "usage.csv");
+  assert.equal(res.v.captured.mimeType, "text/csv");
+  assert.equal(res.v.captured.source, "blob");
+  assert.equal(new TextDecoder().decode(res.v.captured.bytes), "date,tokens\n2026-12-25,42\n");
+  assert.equal(clickListeners.size, 0);
+
+  // 2. Direct <a href="data:text/csv,..."> click
+  prevented = false;
+  const dataRes = await handle(
+    { op: "clickDownload", args: { selector: "#data-link", requestId: "req-2", deadlineAt: Date.now() + 5000 } },
+    { id: "bridge" },
+  );
+  assert.equal(dataRes.ok, true, dataRes.e);
+  assert.equal(prevented, true);
+  assert.equal(dataRes.v.captured.filename, "data-usage.csv");
+  assert.equal(dataRes.v.captured.mimeType, "text/csv");
+  assert.equal(dataRes.v.captured.source, "data");
+  assert.equal(new TextDecoder().decode(dataRes.v.captured.bytes), "day,cost\n1,2");
+});
+
+test("content: snapshot with selector and includePopovers appends visible portal listbox/dialog outside selector", async () => {
+  const makeEl = (tag, { id = "", role = null, text = "", visible = true, attrs = {}, children = [] } = {}) => {
+    const el = {
+      nodeType: 1,
+      localName: tag,
+      id,
+      isConnected: true,
+      children,
+      childNodes: text ? [{ nodeType: 3, data: text }, ...children] : children,
+      innerText: text,
+      textContent: text,
+      ownerDocument: null,
+      parentElement: null,
+      checkVisibility: () => visible,
+      getClientRects: () => (visible ? [{ left: 0, top: 0, width: 100, height: 24 }] : []),
+      getBoundingClientRect: () => ({ left: 0, top: 0, right: 100, bottom: 24, width: 100, height: 24 }),
+      getAttribute: (name) => (name === "role" ? role : (attrs[name] ?? null)),
+      hasAttribute: (name) => (name === "role" ? role !== null : Object.hasOwn(attrs, name)),
+      contains(target) {
+        if (target === el) return true;
+        return this.children.some((c) => c.contains?.(target));
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          for (const c of n.children || []) {
+            if (sel === "[role=option]" && c.getAttribute("role") === "option") out.push(c);
+            else if (sel === "#hpv2-main" && c.id === "hpv2-main") out.push(c);
+            else if (sel.includes('[role="listbox"]') && ["listbox", "menu", "dialog", "alertdialog"].includes(c.getAttribute("role"))) out.push(c);
+            walk(c);
+          }
+        };
+        walk(el);
+        return out;
+      },
+    };
+    for (const c of children) c.parentElement = el;
+    return el;
+  };
+
+  const groupBtn = makeEl("button", { text: "Group", attrs: { "aria-expanded": "true" } });
+  const main = makeEl("main", { id: "hpv2-main", children: [groupBtn] });
+  const optDay = makeEl("div", { role: "option", text: "By day" });
+  const optModel = makeEl("div", { role: "option", text: "By model" });
+  const portalListbox = makeEl("div", { role: "listbox", children: [optDay, optModel] });
+  const hiddenMenu = makeEl("div", { role: "menu", text: "Hidden menu", visible: false });
+  const body = makeEl("body", { children: [main, portalListbox, hiddenMenu] });
+
+  const doc = {
+    nodeType: 9,
+    title: "Usage",
+    body,
+    documentElement: { scrollHeight: 800, children: [body] },
+    visibilityState: "visible",
+    readyState: "complete",
+  };
+  const assignDoc = (n) => {
+    n.ownerDocument = doc;
+    for (const c of n.children || []) assignDoc(c);
+  };
+  assignDoc(body);
+
+  const win = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    scrollY: 0,
+    getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+  };
+  doc.defaultView = win;
+
+  const { handle } = loadContent(doc, win, { location: { href: "https://portal.example.test/usage" } });
+
+  const withoutPopovers = await handle({ op: "snapshot", args: { selector: "#hpv2-main" } }, { id: "bridge" });
+  assert.equal(withoutPopovers.ok, true, withoutPopovers.e);
+  assert.match(withoutPopovers.v.text, /button "Group" expanded/);
+  assert.doesNotMatch(withoutPopovers.v.text, /By day/);
+
+  const withPopovers = await handle({ op: "snapshot", args: { selector: "#hpv2-main", includePopovers: true } }, { id: "bridge" });
+  assert.equal(withPopovers.ok, true, withPopovers.e);
+  assert.match(withPopovers.v.text, /button "Group" expanded/);
+  assert.match(withPopovers.v.text, /--- \[popover listbox\] ---/);
+  assert.match(withPopovers.v.text, /option "By day"/);
+  assert.match(withPopovers.v.text, /option "By model"/);
+  assert.doesNotMatch(withPopovers.v.text, /Hidden menu/);
 });

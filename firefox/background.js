@@ -33,6 +33,8 @@ let hostConnected = false;
 let lastDisconnectError = null;
 let activeSaveImage = null; // { requestId, tabId, cancelled, cancelReason }
 let saveImageSequence = 0;
+let activeDownload = null; // { requestId, tabId, resolveCaptured, rejectCaptured, abort }
+let downloadSequence = 0;
 // Unlabelled CLI clients are absent from the handoff list, but own their own delays.
 let connectedOwners = null;
 const activeDelays = new Map();
@@ -54,11 +56,23 @@ function cancelActiveSaveImage(reason, byPause = false) {
   ).catch(() => {});
 }
 
+function cancelActiveDownload(reason, byPause = false) {
+  if (!activeDownload) return;
+  const current = activeDownload;
+  current.abort(new Error(reason));
+  if (!current.armed) return;
+  current.armed = false;
+  Promise.resolve(
+    browser.tabs.sendMessage(current.tabId, { op: "abortDownload", args: { requestId: current.requestId, paused: byPause, reason } }, { frameId: 0 }),
+  ).catch(() => {});
+}
+
 function setPausedState(next) {
   paused = !!next;
   if (paused) {
     cancelDelays(PAUSE_ERROR);
     cancelActiveSaveImage(PAUSE_ERROR, true);
+    cancelActiveDownload(PAUSE_ERROR, true);
   }
 }
 
@@ -271,6 +285,18 @@ async function getState() {
 }
 
 browser.runtime.onMessage.addListener((msg, sender) => {
+  if (
+    msg?.type === "capturedDownload" &&
+    sender.id === browser.runtime.id &&
+    activeDownload &&
+    sender.tab?.id === activeDownload.tabId &&
+    sender.frameId === 0 &&
+    msg.requestId === activeDownload.requestId
+  ) {
+    if (msg.error) activeDownload.rejectCaptured(new Error(String(msg.error)));
+    else if (msg.captured) activeDownload.resolveCaptured(msg.captured);
+    return Promise.resolve({ ok: true });
+  }
   const popupPrefix = browser.runtime.getURL("popup/");
   if (
     sender.id !== browser.runtime.id ||
@@ -358,6 +384,7 @@ function connect() {
       connectedOwners = null;
       cancelDelays("Host process disconnected");
       cancelActiveSaveImage("Host process disconnected");
+      cancelActiveDownload("Host process disconnected");
       for (const pending of pendingHandoffs.values()) pending.resolve(false);
       updateBadge();
       broadcastState();
@@ -958,6 +985,7 @@ const methods = {
       exactWait: true, waitAnyOf: true, scopedWait: true, scrollMetrics: true,
       extractAttributes: true, extractProperties: true, imageWait: true, screenshotMetadata: true,
       blur: true, saveImage: true, actionText: true, roleName: true, pointerOffsets: true, delayMs: connectedOwners !== null,
+      spaDownload: true, snapshotPopovers: true,
       tabHandoff: sessions !== null,
     };
   },
@@ -1059,12 +1087,47 @@ const methods = {
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 300000) {
       throw new Error("download timeoutMs must be between 1000 and 300000");
     }
-    return confirmClickDownload(browser.downloads, timeoutMs, async (deadlineAt) => {
-      const { incognito, cookieStoreId } = await browser.tabs.get(tabId);
-      if (paused) throw new Error(PAUSE_ERROR);
-      const target = await sendTab(tabId, "clickDownload", { ref, selector, frameSelector, expectedUrl, deadlineAt }, timeoutMs);
-      return { ...target, incognito, cookieStoreId };
+    const requestId = `${browserSession}:dl:${++downloadSequence}`;
+    let resolveCaptured;
+    let rejectCaptured;
+    const capturedPromise = new Promise((resolve, reject) => {
+      resolveCaptured = resolve;
+      rejectCaptured = reject;
     });
+    // Avoid unhandled rejection if download finishes via onCreated before/after an async capture error.
+    capturedPromise.catch(() => {});
+    let abortFn;
+    const abortPromise = new Promise((_, reject) => { abortFn = reject; });
+    abortPromise.catch(() => {});
+    const opState = { requestId, tabId, resolveCaptured, rejectCaptured, abort: abortFn, armed: false };
+    activeDownload = opState;
+    try {
+      return await confirmClickDownload(
+        browser.downloads,
+        timeoutMs,
+        async (deadlineAt) => {
+          const { incognito, cookieStoreId } = await browser.tabs.get(tabId);
+          if (paused) throw new Error(PAUSE_ERROR);
+          const target = await sendTab(
+            tabId,
+            "clickDownload",
+            { ref, selector, frameSelector, expectedUrl, requestId, deadlineAt },
+            timeoutMs,
+          );
+          if (target.expectedUrl === null && !target.captured) opState.armed = true;
+          return { ...target, incognito, cookieStoreId };
+        },
+        { abortPromise, capturedPromise },
+      );
+    } finally {
+      if (activeDownload === opState) activeDownload = null;
+      if (opState.armed) {
+        opState.armed = false;
+        Promise.resolve(
+          browser.tabs.sendMessage(tabId, { op: "abortDownload", args: { requestId, reason: "Download finished" } }, { frameId: 0 }),
+        ).catch(() => {});
+      }
+    }
   },
 
   async saveImage(params) {

@@ -357,7 +357,7 @@
     return text;
   }
 
-  function snapshot({ mode = "page", scope = "page", selector, frameSelector, maxChars = 10000, offset = 0, allowMissing = false } = {}) {
+  function snapshot({ mode = "page", scope = "page", selector, frameSelector, maxChars = 10000, offset = 0, allowMissing = false, includePopovers = false } = {}) {
     let root = document.body || document.documentElement;
     if (frameSelector) {
       const frame = document.querySelector(frameSelector);
@@ -489,6 +489,48 @@
 
     walk(root);
     flush();
+    if (includePopovers && selector) {
+      const doc = root.ownerDocument || document;
+      const body = doc.body || doc.documentElement;
+      if (body && body !== root) {
+        const popoverSelectors = [
+          '[role="listbox"], [role="menu"], [role="dialog"], [role="alertdialog"], dialog[open]',
+          '[popover]:popover-open',
+        ];
+        const found = [];
+        const seen = new Set();
+        const isAllowedPopover = (el) => {
+          if (seen.has(el) || el === root || root.contains?.(el) || el.contains?.(root)) return false;
+          if (isOverlay(el) || el.getAttribute("aria-hidden") === "true" || el.inert || el.hasAttribute("inert")) return false;
+          if (!visible(el) && contentsVisibility(el) !== true) return false;
+          for (let anc = composedParent(el); anc; anc = composedParent(anc)) {
+            if (anc.inert || anc.hasAttribute?.("inert") || anc.getAttribute?.("aria-hidden") === "true") return false;
+          }
+          return true;
+        };
+        for (const sel of popoverSelectors) {
+          try {
+            forEachSelectorDeep(body, sel, (el) => {
+              if (isAllowedPopover(el)) {
+                seen.add(el);
+                found.push(el);
+              }
+              return false;
+            });
+          } catch {}
+        }
+        // Keep only outermost portals so nested controls (e.g. a listbox inside a dialog) are not walked twice.
+        const topPortals = found.filter((el) => !found.some((other) => other !== el && other.contains?.(el)));
+        for (const portal of topPortals) {
+          if (!onlyRefs) {
+            const label = roleOf(portal) || portal.localName;
+            lines.push(`--- [popover ${label}] ---`);
+          }
+          walk(portal);
+          flush();
+        }
+      }
+    }
     const full = lines.join("\n").replace(/\n{3,}/g, "\n\n");
     const text = full.slice(offset, offset + maxChars);
     return {
@@ -1272,23 +1314,240 @@
     return [desc, note].filter(Boolean).join(" ");
   }
 
-  function clickDownload(target) {
+  const DOWNLOAD_CAPTURE_MAX_BYTES = 50 * 1024 * 1024;
+  const DOWNLOAD_CAPTURE_MAX_BASE64 = Math.ceil(DOWNLOAD_CAPTURE_MAX_BYTES / 3) * 4;
+  let activeDownload = null; // { requestId, doc, onClick, controller, timer, cancelReason }
+
+  function clearActiveDownload(requestId, reason) {
+    if (!activeDownload) return;
+    if (requestId !== undefined && activeDownload.requestId !== requestId) return;
+    const state = activeDownload;
+    activeDownload = null;
+    clearTimeout(state.timer);
+    try {
+      state.doc?.removeEventListener?.("click", state.onClick, true);
+    } catch {}
+    if (reason && !state.controller.signal.aborted) {
+      state.cancelReason = reason;
+      state.controller.abort(new Error(reason));
+    }
+  }
+
+  function decodeDataUrl(raw) {
+    const comma = raw.indexOf(",");
+    if (comma < 0) throw new Error("Invalid data: download URL");
+    const meta = raw.slice(5, comma).split(";").map((p) => p.trim()).filter(Boolean);
+    const isBase64 = meta.some((p) => p.toLowerCase() === "base64");
+    const mimeType = meta.length && meta[0].includes("/") ? meta[0].toLowerCase() : "application/octet-stream";
+    const payload = raw.slice(comma + 1);
+    let bytes;
+    if (isBase64) {
+      const b64 = payload.replace(/\s+/g, "");
+      if (b64.length > DOWNLOAD_CAPTURE_MAX_BASE64) throw new Error("Download exceeds the 50 MiB capture limit");
+      try {
+        bytes = Uint8Array.fromBase64(b64);
+      } catch {
+        throw new Error("Invalid base64 data: download payload");
+      }
+    } else {
+      let decoded;
+      try {
+        decoded = decodeURIComponent(payload);
+      } catch {
+        throw new Error("Invalid percent-encoded data: download payload");
+      }
+      bytes = new TextEncoder().encode(decoded);
+    }
+    if (bytes.byteLength > DOWNLOAD_CAPTURE_MAX_BYTES) throw new Error("Download exceeds the 50 MiB capture limit");
+    return { bytes, mimeType };
+  }
+
+  async function readBoundedDownloadResponse(response, signal) {
+    const declaredHeader = response.headers?.get?.("content-length");
+    if (declaredHeader !== null && declaredHeader !== undefined && declaredHeader !== "") {
+      const declared = Number(declaredHeader);
+      if (Number.isFinite(declared) && declared > DOWNLOAD_CAPTURE_MAX_BYTES) {
+        throw new Error("Download exceeds the 50 MiB capture limit");
+      }
+    }
+    if (response.body && typeof response.body.getReader === "function") {
+      const reader = response.body.getReader();
+      const chunks = [];
+      let total = 0;
+      try {
+        while (true) {
+          if (signal.aborted) {
+            await reader.cancel().catch(() => {});
+            throw signal.reason || new Error("Download was cancelled");
+          }
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || !value.byteLength) continue;
+          const part = value instanceof Uint8Array ? value : new Uint8Array(value);
+          total += part.byteLength;
+          if (total > DOWNLOAD_CAPTURE_MAX_BYTES) {
+            await reader.cancel().catch(() => {});
+            throw new Error("Download exceeds the 50 MiB capture limit");
+          }
+          chunks.push(part);
+        }
+      } finally {
+        try { reader.releaseLock?.(); } catch {}
+      }
+      const out = new Uint8Array(total);
+      let offset = 0;
+      for (const part of chunks) {
+        out.set(part, offset);
+        offset += part.byteLength;
+      }
+      return out;
+    }
+    const buf = await response.arrayBuffer();
+    if (signal.aborted) throw signal.reason || new Error("Download was cancelled");
+    if (buf.byteLength > DOWNLOAD_CAPTURE_MAX_BYTES) throw new Error("Download exceeds the 50 MiB capture limit");
+    return new Uint8Array(buf);
+  }
+
+  function startBlobOrDataCapture(anchor, doc, controller) {
+    const rawHref = anchor.getAttribute("href");
+    if (!rawHref) return null;
+    let parsed;
+    try {
+      parsed = new URL(rawHref, doc.baseURI);
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== "blob:" && parsed.protocol !== "data:") return null;
+    const filename = anchor.getAttribute("download") || "";
+    if (parsed.protocol === "data:") {
+      return {
+        promise: Promise.resolve().then(() => {
+          const { bytes, mimeType } = decodeDataUrl(parsed.href);
+          return { bytes, filename, mimeType, source: "data" };
+        }),
+      };
+    }
+    // Strictly require same-origin blob: URL and page-context content.fetch (never privileged extension fetch).
+    const docOrigin = doc.location?.origin || location.origin;
+    let blobOrigin = null;
+    try {
+      blobOrigin = new URL(parsed.href.slice(5)).origin;
+    } catch {}
+    if (!docOrigin || docOrigin === "null" || !blobOrigin || blobOrigin !== docOrigin) return null;
+    const pageFetch = typeof content !== "undefined" && typeof content?.fetch === "function"
+      ? content.fetch.bind(content)
+      : null;
+    if (!pageFetch) return null;
+    // Start fetch synchronously inside the click handler before page code can call URL.revokeObjectURL().
+    const responsePromise = pageFetch(parsed.href, { signal: controller.signal });
+    return {
+      promise: (async () => {
+        const response = await responsePromise;
+        if (!response || !response.ok) throw new Error(`Blob download read failed with HTTP ${response?.status ?? "error"}`);
+        const mimeType = (response.headers?.get?.("content-type") || "").split(";")[0].trim().toLowerCase() || "application/octet-stream";
+        const bytes = await readBoundedDownloadResponse(response, controller.signal);
+        return { bytes, filename, mimeType, source: "blob" };
+      })(),
+    };
+  }
+
+  async function clickDownload(target) {
     const el = resolve(target);
     if (!el) throw new Error("Download click needs a ref or selector");
     el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-    const documentUrl = el.ownerDocument.URL;
+    const doc = el.ownerDocument || document;
+    const documentUrl = doc.URL;
     let node = el;
-    while (node && !node.matches("a[href], area[href]")) node = node.parentElement ?? node.getRootNode().host;
-    const rawUrl = target.expectedUrl ?? node?.getAttribute("href");
-    if (rawUrl === undefined || rawUrl === null) throw new Error("Provide expectedUrl for a download button without a link");
-    const expectedUrl = new URL(rawUrl, el.ownerDocument.baseURI);
-    if (expectedUrl.protocol !== "http:" && expectedUrl.protocol !== "https:") {
-      throw new Error("Firefox can only confirm HTTP(S) download links; other schemes may omit attribution");
+    while (node && !node.matches?.("a[href], area[href]")) node = node.parentElement ?? node.getRootNode?.()?.host;
+
+    const explicitUrl = target.expectedUrl !== undefined && target.expectedUrl !== null ? target.expectedUrl : null;
+    const linkHref = node?.getAttribute("href") ?? null;
+    let expectedUrl = null;
+    let allowSelfAnchorCapture = false;
+
+    if (explicitUrl !== null) {
+      const parsed = new URL(explicitUrl, doc.baseURI);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        throw new Error("Firefox can only confirm HTTP(S) download links; other schemes may omit attribution");
+      }
+      expectedUrl = parsed.href;
+    } else if (linkHref !== null) {
+      const parsed = new URL(linkHref, doc.baseURI);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        expectedUrl = parsed.href;
+      } else if (parsed.protocol === "blob:" || parsed.protocol === "data:") {
+        allowSelfAnchorCapture = true;
+      } else if (parsed.protocol !== "javascript:") {
+        throw new Error("Firefox can only confirm HTTP(S), blob:, or data: download links");
+      }
     }
+
     const clickedAt = Date.now();
     if (clickedAt >= target.deadlineAt) throw new Error("Download confirmation timed out before clicking");
-    click(el);
-    return { documentUrl, expectedUrl: expectedUrl.href, clickedAt };
+
+    if (expectedUrl !== null) {
+      click(el);
+      return { documentUrl, expectedUrl, clickedAt };
+    }
+
+    // SPA button or blob:/data: link: intercept attached <a href="blob:|data:"> clicks in capture phase
+    // so Firefox saves via downloads.download({ saveAs: false }) without triggering a Save File dialog.
+    clearActiveDownload(undefined, "Superseded by a new download");
+    const controller = new AbortController();
+    const requestId = target.requestId;
+    let syncCapture = null;
+    let dispatchingInitialClick = true;
+
+    const onClick = (event) => {
+      const rawTarget = event.target;
+      const anchor = rawTarget?.closest?.("a[href], area[href]") || (rawTarget?.matches?.("a[href], area[href]") ? rawTarget : null);
+      if (!anchor) return;
+      if (dispatchingInitialClick && !allowSelfAnchorCapture && (anchor === el || anchor === node)) return;
+      const started = startBlobOrDataCapture(anchor, doc, controller);
+      if (!started) return;
+      event.preventDefault();
+      // Disarm immediately so only one anchor click is captured.
+      try { doc.removeEventListener("click", onClick, true); } catch {}
+      if (dispatchingInitialClick) {
+        syncCapture = started.promise;
+        return;
+      }
+      started.promise.then(
+        (captured) => {
+          clearActiveDownload(requestId);
+          browser.runtime.sendMessage({ type: "capturedDownload", requestId, captured }).catch(() => {});
+        },
+        (err) => {
+          const msg = String(err?.message || err);
+          clearActiveDownload(requestId);
+          browser.runtime.sendMessage({ type: "capturedDownload", requestId, error: msg }).catch(() => {});
+        },
+      );
+    };
+
+    const remainingMs = Number.isFinite(target.deadlineAt) ? Math.max(1, target.deadlineAt - Date.now()) : 30_000;
+    const timer = setTimeout(() => clearActiveDownload(requestId, "Download capture timed out"), remainingMs);
+    activeDownload = { requestId, doc, onClick, controller, timer, cancelReason: null };
+    doc.addEventListener?.("click", onClick, true);
+
+    try {
+      click(el);
+    } finally {
+      dispatchingInitialClick = false;
+    }
+
+    if (syncCapture) {
+      try {
+        const captured = await syncCapture;
+        clearActiveDownload(requestId);
+        return { documentUrl, expectedUrl: null, clickedAt, captured };
+      } catch (err) {
+        clearActiveDownload(requestId);
+        throw err;
+      }
+    }
+
+    return { documentUrl, expectedUrl: null, clickedAt };
   }
 
   function waitRoot({ scope, frameSelector }) {
@@ -2085,6 +2344,15 @@
           const v = await saveImage(msg.args);
           return { ok: true, v };
         }
+        if (msg.op === "clickDownload") {
+          // Return directly so any captured Uint8Array survives structured cloning without JSON stringify overhead.
+          const v = await clickDownload(msg.args);
+          return { ok: true, v };
+        }
+        if (msg.op === "abortDownload") {
+          clearActiveDownload(msg.args?.requestId, msg.args?.reason || "Download aborted");
+          return { ok: true, v: true };
+        }
         if (msg.op === "abortSaveImage") {
           if (activeSaveImage && activeSaveImage.requestId === msg.args?.requestId) {
             activeSaveImage.abortedByPause = !!msg.args?.paused;
@@ -2114,9 +2382,6 @@
             else captures.delete(msg.args.id);
             if (cursor) cursor.layer.hidden = captures.size > 0;
             result = true;
-            break;
-          case "clickDownload":
-            result = clickDownload(msg.args);
             break;
           case "check":
             if (msg.args.scope) result = checkRegion(msg.args);

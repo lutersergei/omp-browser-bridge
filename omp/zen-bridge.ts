@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { FirefoxBridge, TabClosedError } from "./client.ts";
 import { actions } from "../firefox/steps.js";
-import { checkActSupport, checkAttributeSupport, checkSaveImageSupport, checkTableResult, validateOptions } from "./arguments.mjs";
+import { checkActSupport, checkAttributeSupport, checkSaveImageSupport, checkSnapshotSupport, checkTableResult, validateOptions } from "./arguments.mjs";
 import { writeSavedImage } from "./image-file.mjs";
 import { type ActResult, stageFiles } from "./index.ts";
 import { createActDiff } from "./snapshot-diff.mjs";
@@ -96,6 +96,8 @@ object or '-' for stdin. Output is JSON. Failed actions exit nonzero; do not ret
   snapshot   {"selector":"main","maxChars":5000}  (resume with offset=nextOffset)
              mode: "page" (default, text and refs) | "interactive" (refs only)
              scope: "page" (default) | "viewport" (visible area only)
+             includePopovers: true (status.snapshotPopovers) appends open portal
+             listbox/menu/dialog popovers mounted outside selector in <body>.
              Use selector in page mode to read full contenteditable blocks.
   extract    {"kind":"table","selector":"table","tableIndex":0}  (returns matchedTables)
              {"kind":"items","selector":".card","fields":{"text":":scope","url":{"selector":"a","attr":"href"},"w":{"selector":"img","prop":"naturalWidth"}}}
@@ -105,7 +107,12 @@ object or '-' for stdin. Output is JSON. Failed actions exit nonzero; do not ret
              press: {"action":"press","value":"Backspace"} (not "key"); synthetic, no native contenteditable edits.
              wait: selector, frameSelector, text, url, gone, exactText, exactValue, image:"decoded" (+previousSrc), timeoutMs
              Final wait: anyOf with named conditions returns matched. See act --help.
-  download   {"selector":"a[download]"}  (expectedUrl for buttons)
+  download   {"selector":"a[download]"}  or {"ref":44} for SPA buttons without href
+             Supports HTTP(S) links (optional expectedUrl) and SPA blob:/data: buttons
+             (status.spaDownload): intercepts attached blob:/data: clicks and saves via
+             downloads.download({saveAs:false}) without a Save File dialog even when
+             browser.download.useDownloadDir is false. Detached links/server buttons
+             fall back to browser downloads (may still prompt if useDownloadDir=false).
   save-image {"selector":"#imgPage","timeoutMs":30000}  (status.saveImage; ref or selector, +frameSelector with selector)
              Saves a visible ready HTML <img> (JPEG/PNG/WebP, up to 16 MiB) to a private temp file without re-encoding.
              Supports data:, blob:, same-origin HTTP(S) and anonymous CORS HTTP(S) in page context (no <canvas>).
@@ -140,6 +147,8 @@ type Info = {
   roleName?: boolean;
   pointerOffsets?: boolean;
   delayMs?: boolean;
+  spaDownload?: boolean;
+  snapshotPopovers?: boolean;
 };
 type Params = Record<string, unknown>;
 type Step = { action: string; files?: string[]; timeoutMs?: number };
@@ -201,6 +210,7 @@ async function execute(bridge: FirefoxBridge, cmd: string, arg: string, p: Param
     imageWait: !!info.imageWait, screenshotMetadata: !!info.screenshotMetadata,
     blur: !!info.blur, saveImage: !!info.saveImage, actionText: !!info.actionText,
     roleName: !!info.roleName, pointerOffsets: !!info.pointerOffsets, delayMs: !!info.delayMs,
+    spaDownload: !!info.spaDownload, snapshotPopovers: !!info.snapshotPopovers,
   };
   if (cmd === "open") return describe(info, await bridge.call<Tab>("tabs", { action: "open", url: webUrl(arg) }));
   if (cmd === "find") {
@@ -220,6 +230,7 @@ async function execute(bridge: FirefoxBridge, cmd: string, arg: string, p: Param
   if (cmd === "act") {
     const steps = p.steps as Step[];
     checkActSupport(info, steps);
+    if (p.diff && typeof p.diff === "object") checkSnapshotSupport(info, p.diff);
     const actDiff = p.diff
       ? createActDiff(
           (params: Params) => bridge.call<{ url: string; documentId: string; text: string; missing?: boolean }>("snapshot", { ...params, tabId }),
@@ -277,6 +288,7 @@ async function execute(bridge: FirefoxBridge, cmd: string, arg: string, p: Param
     if (shot.scale !== undefined) out.scale = shot.scale;
     return out;
   }
+  if (cmd === "snapshot") checkSnapshotSupport(info, p);
   if (cmd === "extract") checkAttributeSupport(info, p.fields);
   if (cmd === "navigate" && p.url !== undefined) p.url = webUrl(String(p.url));
   const timeoutMs = Number(p.timeoutMs ?? 30_000) + 5000;

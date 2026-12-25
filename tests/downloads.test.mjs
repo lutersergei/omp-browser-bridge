@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { confirmClickDownload as confirm } from "../firefox/downloads.js";
+import { confirmClickDownload as confirm, sanitizeDownloadFilename } from "../firefox/downloads.js";
 
 const target = {
   documentUrl: "https://example.test/exports?year=2026#files",
@@ -108,4 +108,198 @@ test("does not execute a second bridge click while a download is being attribute
   await assert.rejects(browser.click(() => { clicked = true; }), /already being confirmed/);
   assert.equal(clicked, false);
   assert.equal((await first).id, 1);
+});
+
+test("sanitizeDownloadFilename strips traversal, separators, control chars, and falls back by MIME type", () => {
+  assert.equal(sanitizeDownloadFilename("../../.bashrc", "text/csv"), "bashrc");
+  assert.equal(sanitizeDownloadFilename("C:\\Users\\evil\\report.csv", "text/csv"), "report.csv");
+  assert.equal(sanitizeDownloadFilename("..//...", "text/csv"), "download.csv");
+  assert.equal(sanitizeDownloadFilename("", "application/json; charset=utf-8"), "download.json");
+  assert.equal(sanitizeDownloadFilename("usage:2026?.csv", "text/csv"), "usage_2026_.csv");
+});
+
+test("saves captured SPA blob download via downloads.download({ saveAs: false }) and revokes object URL", async () => {
+  const items = new Map();
+  const calls = [];
+  const revoked = [];
+  const downloads = {
+    onCreated: event(),
+    onChanged: event(),
+    onErased: event(),
+    async download(opts) {
+      calls.push(opts);
+      const id = 99;
+      items.set(id, {
+        id,
+        url: opts.url,
+        state: "complete",
+        exists: true,
+        filename: `/Downloads/${opts.filename}`,
+        fileSize: 11,
+        bytesReceived: 11,
+        mime: "text/csv",
+        error: null,
+      });
+      queueMicrotask(() => downloads.onChanged.emit({ id }));
+      return id;
+    },
+    async search({ id }) {
+      return items.has(id) ? [items.get(id)] : [];
+    },
+  };
+  const urlApi = {
+    createObjectURL: () => "blob:moz-extension://test/captured-1",
+    revokeObjectURL: (u) => revoked.push(u),
+  };
+
+  const result = await confirm(
+    downloads,
+    1500,
+    async () => ({
+      documentUrl: "https://portal.example.test/usage",
+      expectedUrl: null,
+      clickedAt: Date.now(),
+      incognito: false,
+      cookieStoreId: "firefox-default",
+      captured: {
+        bytes: new TextEncoder().encode("date,cost\n1"),
+        filename: "../usage.csv",
+        mimeType: "text/csv",
+        source: "blob",
+      },
+    }),
+    { urlApi },
+  );
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].saveAs, false);
+  assert.equal(calls[0].conflictAction, "uniquify");
+  assert.equal(calls[0].filename, "usage.csv");
+  assert.deepEqual(revoked, ["blob:moz-extension://test/captured-1"]);
+  assert.deepEqual(result, {
+    id: 99,
+    status: "complete",
+    path: "/Downloads/usage.csv",
+    size: 11,
+    bytesReceived: 11,
+    mimeType: "text/csv",
+    error: null,
+  });
+  assert.deepEqual([downloads.onCreated.size, downloads.onChanged.size, downloads.onErased.size], [0, 0, 0]);
+});
+
+test("saves asynchronously captured SPA download delivered via capturedPromise", async () => {
+  const items = new Map();
+  let resolveCaptured;
+  const capturedPromise = new Promise((resolve) => { resolveCaptured = resolve; });
+  const downloads = {
+    onCreated: event(),
+    onChanged: event(),
+    onErased: event(),
+    async download(opts) {
+      const id = 101;
+      items.set(id, {
+        id,
+        url: opts.url,
+        state: "complete",
+        exists: true,
+        filename: `/Downloads/${opts.filename}`,
+        fileSize: 4,
+        bytesReceived: 4,
+        mime: "application/json",
+        error: null,
+      });
+      return id;
+    },
+    async search({ id }) {
+      return items.has(id) ? [items.get(id)] : [];
+    },
+  };
+  const urlApi = { createObjectURL: () => "blob:moz-extension://test/async-1", revokeObjectURL: () => {} };
+
+  const pending = confirm(
+    downloads,
+    1500,
+    async () => ({
+      documentUrl: "https://portal.example.test/usage",
+      expectedUrl: null,
+      clickedAt: Date.now(),
+      incognito: false,
+      cookieStoreId: "firefox-default",
+    }),
+    { capturedPromise, urlApi },
+  );
+  setTimeout(() => {
+    resolveCaptured({
+      bytes: new TextEncoder().encode("{}\n"),
+      filename: "export.json",
+      mimeType: "application/json",
+      source: "blob",
+    });
+  }, 15);
+
+  const result = await pending;
+  assert.equal(result.id, 101);
+  assert.equal(result.status, "complete");
+  assert.equal(result.path, "/Downloads/export.json");
+  assert.equal(result.mimeType, "application/json");
+});
+
+test("unscoped button fallback matches same-origin blob: and same-referrer https:, ignoring cross-origin blobs", async () => {
+  const items = new Map();
+  const downloads = {
+    onCreated: event(),
+    onChanged: event(),
+    onErased: event(),
+    async search({ id }) {
+      return items.has(id) ? [items.get(id)] : [];
+    },
+  };
+  const emit = (id, fields) => {
+    const item = {
+      id,
+      startTime: new Date(target.clickedAt + 5).toISOString(),
+      incognito: false,
+      cookieStoreId: "firefox-default",
+      state: "complete",
+      filename: `/Downloads/${id}.csv`,
+      exists: true,
+      fileSize: 12,
+      bytesReceived: 12,
+      mime: "text/csv",
+      ...fields,
+    };
+    items.set(id, item);
+    downloads.onCreated.emit(item);
+  };
+
+  const result = await confirm(downloads, 1500, async () => {
+    // Cross-origin blob and unattributed HTTP download must be ignored.
+    emit(1, { url: "blob:https://other.test/1111", referrer: "" });
+    emit(2, { url: "https://example.test/no-ref.csv", referrer: "" });
+    emit(3, { url: "blob:https://example.test/2222", referrer: "" });
+    return {
+      documentUrl: "https://example.test/usage",
+      expectedUrl: null,
+      clickedAt: target.clickedAt,
+      incognito: false,
+      cookieStoreId: "firefox-default",
+    };
+  });
+
+  assert.equal(result.id, 3);
+  assert.equal(result.status, "complete");
+  assert.equal(result.mimeType, "text/csv");
+
+  // Timeout on unscoped button includes Save File dialog hint.
+  await assert.rejects(
+    confirm(downloads, 30, async () => ({
+      documentUrl: "https://example.test/usage",
+      expectedUrl: null,
+      clickedAt: target.clickedAt,
+      incognito: false,
+      cookieStoreId: "firefox-default",
+    })),
+    /browser\.download\.useDownloadDir/,
+  );
 });

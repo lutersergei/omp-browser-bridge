@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { actions, extractProperties, validateSteps } from "../firefox/steps.js";
 import { FirefoxBridge, getSocketDir, TabClosedError, ZEN_ADDON_INSTALL } from "./client.ts";
-import { checkActSupport, checkAttributeSupport, checkSaveImageSupport, checkTableResult } from "./arguments.mjs";
+import { checkActSupport, checkAttributeSupport, checkSaveImageSupport, checkSnapshotSupport, checkTableResult } from "./arguments.mjs";
 import { writeSavedImage } from "./image-file.mjs";
 import { SnapshotHistory } from "./snapshot-diff.mjs";
 import { findMatchingTab, TabSelection } from "./tab-target.mjs";
@@ -40,6 +40,8 @@ interface PingResult {
   roleName?: boolean;
   pointerOffsets?: boolean;
   delayMs?: boolean;
+  spaDownload?: boolean;
+  snapshotPopovers?: boolean;
   userAgent?: string;
 }
 
@@ -605,6 +607,7 @@ export default function firefoxExtension(pi: ExtensionAPI) {
       scope: z.enum(["page", "viewport"]).optional(),
       selector: z.string().optional().describe("CSS selector of the subtree to read; in page mode expands contenteditable editors within it"),
       frameSelector: z.string().optional().describe("CSS selector of an iframe to read within (e.g. '#my-iframe')"),
+      includePopovers: z.boolean().optional().describe("When selector is set, also append open portal listbox/menu/dialog elements rendered outside selector in <body>"),
       maxChars: z.number().int().optional().describe("Default 10000"),
       offset: z.number().int().optional().describe("Character offset for paging"),
       diff: z.boolean().optional().describe("Only changes since the last snapshot of the same tab, document, scope and character window; first call returns a baseline"),
@@ -618,13 +621,23 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     async execute(_id, params, signal) {
       const revision = selection.revision;
       const { b, id } = requireTab(params.tabId);
+      checkSnapshotSupport(await tabCapabilities(b), params);
       const snap = await rpc<Snapshot>(
         b, "snapshot",
-        { tabId: id, mode: params.mode, scope: params.scope, selector: params.selector, frameSelector: params.frameSelector, maxChars: params.maxChars ?? 10_000, offset: params.offset ?? 0 },
+        {
+          tabId: id,
+          mode: params.mode,
+          scope: params.scope,
+          selector: params.selector,
+          frameSelector: params.frameSelector,
+          includePopovers: params.includePopovers,
+          maxChars: params.maxChars ?? 10_000,
+          offset: params.offset ?? 0,
+        },
         signal,
       );
       selection.setFromTool(id, revision);
-      const key = JSON.stringify([id, params.mode ?? "page", params.scope ?? "page", params.selector, params.frameSelector, snap.offset, params.maxChars ?? 10_000]);
+      const key = JSON.stringify([id, params.mode ?? "page", params.scope ?? "page", params.selector, params.frameSelector, params.includePopovers === true, snap.offset, params.maxChars ?? 10_000]);
       const heading = snapshotHeading(snap, id);
       const changes = history.observe(key, snap, params.diff === true, MAX_OUTPUT - heading.length);
       const details = { tabId: id, url: snap.url, nextOffset: snap.nextOffset };
@@ -739,14 +752,14 @@ export default function firefoxExtension(pi: ExtensionAPI) {
     name: "firefox_download",
     label: "Firefox Download",
     description:
-      "Click a download link in Firefox and confirm the resulting browser download. Returns its local path, size and status; never selects a download by timing alone. " +
-      "Provide expectedUrl for a button or a link whose download URL differs from its href. Downloads Firefox cannot attribute are not confirmed.",
+      "Click a download link or SPA export button in Firefox and confirm the resulting browser download. Returns its local path, size, status and mimeType when available. " +
+      "Supports HTTP(S) links (with optional expectedUrl) and SPA buttons without href (capturing attached blob:/data: downloads with saveAs:false to avoid the Save File dialog, or falling back to origin/referrer-matched browser downloads).",
     parameters: z.object({
       tabId,
       ref: z.number().int().optional().describe("Snapshot reference for the link or button"),
       selector: z.string().optional().describe("CSS selector for the link or button"),
       frameSelector: z.string().optional().describe("CSS selector of an iframe containing the target"),
-      expectedUrl: z.string().optional().describe("Exact download URL when it cannot be inferred from the link"),
+      expectedUrl: z.string().optional().describe("Exact HTTP(S) download URL when known and different from href; omit for SPA blob:/data: export buttons"),
       timeoutMs: z.number().int().min(1000).max(300000).optional().describe("Maximum wait in milliseconds (default 30000)"),
     }).strict(),
     defaultInactive: true,
@@ -761,6 +774,7 @@ export default function firefoxExtension(pi: ExtensionAPI) {
         path: string | null;
         size: number | null;
         bytesReceived: number;
+        mimeType?: string;
         error: string | null;
       }>(b, "download", { ...params, tabId: id, timeoutMs }, signal, timeoutMs + 5000);
       selection.setFromTool(id, revision);

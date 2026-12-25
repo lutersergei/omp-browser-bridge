@@ -1,6 +1,6 @@
 {
   "name": "omp-browser-bridge",
-  "version": "0.3.8",
+  "version": "0.3.9",
   "description": "Drive your installed Firefox from the omp coding agent via WebExtension and native messaging bridge",
   "type": "module",
   "license": "MIT",
@@ -37,8 +37,9 @@
   },
   "scripts": {
     "install-host": "node scripts/install-host.mjs",
+    "install-skills": "node scripts/install-skills.mjs",
     "lint:addon": "web-ext lint --source-dir firefox",
-    "lint:syntax": "node --check host/host.mjs scripts/install-host.mjs scripts/bump-version.mjs scripts/run-tests.mjs firefox/background.js firefox/content.js firefox/popup/popup.js tests/content-frame.test.mjs tests/relay-parity.test.mjs",
+    "lint:syntax": "node --check host/host.mjs scripts/install-host.mjs scripts/install-skills.mjs scripts/bump-version.mjs scripts/run-tests.mjs firefox/background.js firefox/content.js firefox/downloads.js firefox/popup/popup.js tests/content-frame.test.mjs tests/relay-parity.test.mjs",
     "lint": "npm run lint:addon && npm run lint:syntax",
     "typecheck": "tsc --noEmit",
     "test": "node scripts/run-tests.mjs",

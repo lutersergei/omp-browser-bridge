@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.9] - 2026-12-25
+
+### Added
+- SPA download support without `href` or `expectedUrl` (`status.spaDownload`): intercepts attached `blob:`/`data:` anchor clicks in capture phase, reads same-origin `blob:` payloads strictly via page-context `content.fetch()` (50 MiB streaming limit, `AbortController` cancellation on Pause/timeout), sanitizes filenames to a basename, and saves via `browser.downloads.download({ saveAs: false, conflictAction: "uniquify" })` to bypass `browser.download.useDownloadDir = false` Save File dialogs.
+- Fallback `downloads.onCreated` matching for detached links and server downloads without `expectedUrl` (origin-matched for `blob:`, referrer-matched for `http(s):`, unique within 500 ms) with a helpful timeout hint when `useDownloadDir = false`.
+- Optional `includePopovers: true` for `snapshot` and `act.diff` (`status.snapshotPopovers`) to append open portal `listbox`/`menu`/`dialog` elements rendered outside `selector` in `<body>`.
+- `scripts/install-skills.mjs` (`npm run install-skills`) to idempotently symlink `agy/skills/zen-bridge` into `~/.agents/skills/zen-bridge` and existing agent provider skill directories (`--dry-run`, `--force`, `--all`, `--sync-omp`, `--with-cli`, `--uninstall`).
+
+### Fixed
+- Return `mimeType` on confirmed downloads and expose `spaDownload` / `snapshotPopovers` capability flags in `ping` / `status`.
+
 ## [0.3.8] - 2026-12-24
 
 ### Added

@@ -1,6 +1,6 @@
 import { checkKeys, extractProperties, target, validateSteps, validateTimeout } from "../firefox/steps.js";
 
-const snapshot = ["selector", "frameSelector", "mode", "scope", "offset", "maxChars"];
+const snapshot = ["selector", "frameSelector", "mode", "scope", "offset", "maxChars", "includePopovers"];
 const extract = ["kind", "selector", "frameSelector", "offset", "limit", "maxTextChars"];
 const fields = {
   snapshot,
@@ -47,6 +47,12 @@ export function checkSaveImageSupport(info) {
   }
 }
 
+export function checkSnapshotSupport(info, options) {
+  if (options && typeof options === "object" && options.includePopovers === true && !info?.snapshotPopovers) {
+    throw new Error("Update the Firefox add-on to use includePopovers");
+  }
+}
+
 export function checkAttributeSupport(info, fields) {
   if (!fields || typeof fields !== "object") return;
   const descriptors = Object.values(fields).filter(field => field && typeof field === "object");
@@ -85,6 +91,12 @@ export function validateOptions(command, options) {
   }
   if (!Object.hasOwn(fields, command)) throw new Error("Unknown operation; see zen-bridge --help");
   checkKeys(options, fields[command], command);
+  if (command === "snapshot") {
+    if (options.includePopovers !== undefined && typeof options.includePopovers !== "boolean") {
+      throw new Error("snapshot: includePopovers must be boolean");
+    }
+    return;
+  }
   if (command === "act") {
     if (options.diff !== undefined && typeof options.diff !== "boolean") {
       checkKeys(options.diff, snapshot, "act.diff");
@@ -93,6 +105,9 @@ export function validateOptions(command, options) {
       }
       if (options.diff.frameSelector !== undefined && (typeof options.diff.frameSelector !== "string" || !options.diff.frameSelector.trim())) {
         throw new Error("act.diff: invalid frameSelector");
+      }
+      if (options.diff.includePopovers !== undefined && typeof options.diff.includePopovers !== "boolean") {
+        throw new Error("act.diff: includePopovers must be boolean");
       }
     }
     return validateSteps(options.steps, options.timeoutMs);

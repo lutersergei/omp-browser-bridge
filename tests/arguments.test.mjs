@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { checkActSupport, checkAttributeSupport, checkSaveImageSupport, checkTableResult, checkWaitSupport, validateOptions } from "../omp/arguments.mjs";
+import { checkActSupport, checkAttributeSupport, checkSaveImageSupport, checkSnapshotSupport, checkTableResult, checkWaitSupport, validateOptions } from "../omp/arguments.mjs";
 
 test("misspelled keys report the failing command or nested step and the supported keys", () => {
   const click = { action: "click", selector: "button" };
@@ -215,4 +215,20 @@ test("action text filters and act.diff selectors validate arguments and capabili
   assert.throws(() => checkActSupport({ exactWait: true }, [{ action: "click", selector: ".item", exactText: "Ферганская" }]), /Update.*target actions by text/);
   assert.doesNotThrow(() => checkActSupport({ actionText: true }, [{ action: "click", selector: ".item", exactText: "Ферганская" }]));
   assert.throws(() => checkActSupport({ actionText: true }, [{ action: "wait", selector: "#status", exactText: "OK" }]), /Update.*exact waits/);
+});
+
+test("snapshot includePopovers validates boolean type and add-on capability", () => {
+  validateOptions("snapshot", { selector: "#hpv2-main", includePopovers: true });
+  validateOptions("snapshot", { selector: "#hpv2-main", includePopovers: false });
+  validateOptions("act", { steps: [{ action: "click", ref: 1 }], diff: { selector: "#hpv2-main", includePopovers: true } });
+
+  assert.throws(() => validateOptions("snapshot", { includePopovers: "yes" }), /snapshot: includePopovers must be boolean/);
+  assert.throws(
+    () => validateOptions("act", { steps: [{ action: "click", ref: 1 }], diff: { includePopovers: 1 } }),
+    /act\.diff: includePopovers must be boolean/,
+  );
+
+  assert.throws(() => checkSnapshotSupport({}, { includePopovers: true }), /Update.*includePopovers/);
+  assert.doesNotThrow(() => checkSnapshotSupport({}, { includePopovers: false }));
+  assert.doesNotThrow(() => checkSnapshotSupport({ snapshotPopovers: true }, { includePopovers: true }));
 });
