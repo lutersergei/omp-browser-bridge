@@ -188,11 +188,11 @@
       }
     }
     if (el.localName === "select") {
-      const selected = [...el.selectedOptions].map((o) => clean(o.text, 40));
+      const selected = [...el.selectedOptions].map((o) => clean(o.text, 48));
       parts.push(`= ${JSON.stringify(selected.join(", "))}`);
       const totalOpts = el.options.length;
-      const opts = [...el.options].slice(0, 5).map((o) => clean(o.text, 20));
-      parts.push(`options: ${opts.join(" | ")}${totalOpts > 5 ? ` | …(${totalOpts} total)` : ""}`);
+      const opts = [...el.options].slice(0, 15).map((o) => clean(o.text, 48));
+      parts.push(`options: ${opts.join(" | ")}${totalOpts > 15 ? ` | …(${totalOpts} total)` : ""}`);
     } else if (includeValue && VALUE_ROLES.has(role)) {
       if (el.isContentEditable) {
         const v = clean(el.innerText, 200);
@@ -375,7 +375,10 @@
       if (!root) throw new Error(`Frame document is not ready for ${frameSelector}`);
     }
     if (selector) {
-      root = querySelectorDeep(root, selector);
+      const matchedSelf = typeof root.matches === "function" && !isOverlay(root) && root.matches(selector);
+      if (!matchedSelf) {
+        root = querySelectorDeep(root, selector) || (root.ownerDocument ? querySelectorDeep(root.ownerDocument, selector) : null);
+      }
       if (!root) {
         if (allowMissing) return { missing: true };
         throw new Error(`No element matches selector ${selector}`);

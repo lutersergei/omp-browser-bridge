@@ -8,6 +8,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.11] - 2026-12-27
+
+### Added
+- CLI ergonomics in `omp/cli-input.mjs` and `omp/zen-bridge.ts`:
+  - `navigate` and `open` accept bare HTTP(S) URLs, `back`/`forward`/`reload` shorthand, and `--snapshot [JSON]` (or `{"snapshot": true | {...}}`) over a single IPC connection.
+  - `snapshot` supports line-level regex filtering via `match` (case-insensitive, auto-scanning up to 180k chars, `contextLines` 0..10) with explicit `scanTruncated: true` when the scan limit is reached.
+  - `extract` accepts CLI shorthands (inferring `kind`, root `attr`/`prop`, array `fields`, `"."` as `":scope"`, and `textContent`/`innerText` as text selectors) while keeping strict protocol validation in `omp/arguments.mjs`.
+  - `act` accepts a bare step array `[...]` or single step object `{"action":...}` plus `press.key` / `select.label` aliases, and returns actionable hints for top-level step verbs (`click`/`fill`/`select`/`text`) and bare-string `eval`.
+- Unit tests for CLI ergonomics (`tests/cli-input.test.mjs`) and `<select>`/`selector:"body"` snapshots (`tests/content-frame.test.mjs`).
+
+### Changed
+- Expand `<select>` option preview in `firefox/content.js` snapshots from `5 options / 20 chars` to `15 options / 48 chars` so standard form dropdowns are visible without truncation while keeping huge lists bounded.
+- Format `zen-bridge act` failures with `error` and `failedStep` first and compact completed step summaries (stripping redundant `options:` lists) so single-line truncating runtimes never hide the failure reason.
+- Update `agy/skills/zen-bridge/SKILL.md` with complete `extract`, `navigate --snapshot`, `snapshot match` (with filter-vs-absence caution), and heredoc `act` examples.
+
+### Fixed
+- Fix `snapshot({ selector: "body" })` failing with `No element matches selector body` both natively in `firefox/content.js` (`root.matches(selector)` + `ownerDocument` fallback) and as a CLI compatibility fallback for older add-ons.
+
 ## [0.3.10] - 2026-12-25
 
 ### Fixed

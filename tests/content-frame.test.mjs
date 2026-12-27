@@ -2275,3 +2275,75 @@ test("content: snapshot with selector and includePopovers appends visible portal
   assert.match(withPopovers.v.text, /option "By model"/);
   assert.doesNotMatch(withPopovers.v.text, /Hidden menu/);
 });
+
+test("content: snapshot shows up to 15 full select options (48 chars) and accepts selector:'body'", async () => {
+  const select6 = {
+    nodeType: 1,
+    localName: "select",
+    isConnected: true,
+    children: [],
+    childNodes: [],
+    options: [
+      { text: "-- Основание --" },
+      { text: "Соответствует регламенту" },
+      { text: "Одобрено по исключению" },
+      { text: "Дубликат" },
+      { text: "Превышен лимит" },
+      { text: "Поставщик заблокирован ИБ" },
+    ],
+    selectedOptions: [{ text: "-- Основание --" }],
+    checkVisibility: () => true,
+    getClientRects: () => [{ left: 0, top: 0, width: 100, height: 24 }],
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 100, bottom: 24, width: 100, height: 24 }),
+    getAttribute: (name) => (name === "aria-label" ? "Основание по R-106" : null),
+    hasAttribute: (name) => name === "aria-label",
+  };
+  const select20 = {
+    ...select6,
+    options: Array.from({ length: 20 }, (_, i) => ({ text: `Option ${i + 1}` })),
+    selectedOptions: [{ text: "Option 1" }],
+    getAttribute: (name) => (name === "aria-label" ? "Большой список" : null),
+  };
+  const body = {
+    nodeType: 1,
+    localName: "body",
+    isConnected: true,
+    children: [select6, select20],
+    childNodes: [select6, select20],
+    checkVisibility: () => true,
+    getClientRects: () => [{ left: 0, top: 0, width: 1280, height: 800 }],
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 1280, bottom: 800, width: 1280, height: 800 }),
+    getAttribute: () => null,
+    hasAttribute: () => false,
+    matches: (sel) => sel === "body",
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const doc = {
+    nodeType: 9,
+    title: "Form",
+    body,
+    documentElement: { scrollHeight: 800, children: [body] },
+    visibilityState: "visible",
+    readyState: "complete",
+    querySelector: (sel) => (sel === "body" ? body : null),
+  };
+  body.ownerDocument = doc;
+  select6.ownerDocument = doc;
+  select20.ownerDocument = doc;
+  const win = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    scrollY: 0,
+    getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+  };
+  doc.defaultView = win;
+
+  const { handle } = loadContent(doc, win, { location: { href: "https://forms.example.test/" } });
+  const res = await handle({ op: "snapshot", args: { selector: "body" } }, { id: "bridge" });
+  assert.equal(res.ok, true, res.e);
+  assert.match(res.v.text, /Соответствует регламенту/);
+  assert.match(res.v.text, /Поставщик заблокирован ИБ/);
+  assert.doesNotMatch(res.v.text, /…\(6 total\)/);
+  assert.match(res.v.text, /Option 15 \| …\(20 total\)/);
+});

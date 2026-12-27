@@ -5,6 +5,7 @@ import { basename, join } from "node:path";
 import { FirefoxBridge, TabClosedError } from "./client.ts";
 import { actions } from "../firefox/steps.js";
 import { checkActSupport, checkAttributeSupport, checkSaveImageSupport, checkSnapshotSupport, checkTableResult, validateOptions } from "./arguments.mjs";
+import { buildFilteredSnapshotResponse, filterSnapshotText, formatActFailure, hintForUnknownCommand, parseCliArgs, parseCommandPayload, prepareSnapshotParams } from "./cli-input.mjs";
 import { writeSavedImage } from "./image-file.mjs";
 import { type ActResult, stageFiles } from "./index.ts";
 import { createActDiff } from "./snapshot-diff.mjs";
@@ -86,15 +87,18 @@ const actHelp = `zen-bridge act HANDLE JSON | -
   wait timeoutMs:0 checks once. If only the final snapshot fails, act returns
   steps, matched (if applicable), diff:null and diffError. Do not repeat the action.`;
 
-const help = `zen-bridge status | find 'title or URL fragment' | open URL | receive [label]
+const help = `zen-bridge status | find 'title or URL fragment' | open URL [--snapshot [JSON]] | receive [label]
 zen-bridge snapshot|extract|act|download|save-image|screenshot|navigate|eval HANDLE [JSON|-]
 zen-bridge activate|close HANDLE
 
 find returns one tab or {candidates:[...]} on success. No match exits 1.
 active = selected in its window; discarded = unloaded to save memory.
 Use the handle from find/open/receive, never a bare tab number. Pass one JSON
-object or '-' for stdin. Output is JSON. Failed actions exit nonzero; do not retry clicks.
+object or '-' for stdin (use heredoc - <<'JSON' for quotes/Cyrillic). Output is JSON.
+Failed actions exit nonzero; do not retry clicks.
   snapshot   {"selector":"main","maxChars":5000}  (resume with offset=nextOffset)
+             match: regex/text line filter (case-insensitive; scans up to 180k chars;
+             optional contextLines 0..10, default 1) - great for long GitHub/doc pages.
              mode: "page" (default, text and refs) | "interactive" (refs only)
              scope: "page" (default) | "viewport" (visible area only)
              includePopovers: true (status.snapshotPopovers) appends open portal
@@ -102,10 +106,12 @@ object or '-' for stdin. Output is JSON. Failed actions exit nonzero; do not ret
              Use selector in page mode to read full contenteditable blocks.
   extract    {"kind":"table","selector":"table","tableIndex":0}  (returns matchedTables)
              {"kind":"items","selector":".card","fields":{"text":":scope","url":{"selector":"a","attr":"href"},"w":{"selector":"img","prop":"naturalWidth"}}}
+             Shorthand accepted in CLI: {"selector":"select option","attr":"value"}
   act        {"steps":[{"action":"click","ref":3},{"action":"wait","selector":"[role=status]","exactText":"Saved"}],"diff":{"selector":"main"}}
+             CLI also accepts a bare step array [...] or single {"action":...} object.
              Actions: ${actions.join(", ")}.
              ref, selector (+text/exactText), or role + name/exactName; pointer offsets and wait.delayMs: see act --help.
-             press: {"action":"press","value":"Backspace"} (not "key"); synthetic, no native contenteditable edits.
+             press: {"action":"press","value":"Backspace"} (CLI also accepts "key"); synthetic, no native contenteditable edits.
              wait: selector, frameSelector, text (visible text only), role+name (aria-label), url, gone, exactText, exactValue, image:"decoded" (+previousSrc), timeoutMs
              Final wait: anyOf with named conditions returns matched. See act --help.
   download   {"selector":"a[download]"}  or {"ref":44} for SPA buttons without href
@@ -122,7 +128,7 @@ object or '-' for stdin. Output is JSON. Failed actions exit nonzero; do not ret
   screenshot HANDLE '{"selector":"main"}'    capture the element in document coordinates (clipped to nested scrollports)
   screenshot HANDLE '{"fullPage":true}'      whole page, up to 16384 CSS px high
              Returns {"path":"...","rect":...,"format":...,"scale":...} (+elementRect, clipped for elements; quality for JPEG).
-  navigate   {"url":"https://example.org/"}  (or action: back, forward, reload)
+  navigate   'https://example.org/' [--snapshot [JSON]]  (or back|forward|reload, or {"url":"...","snapshot":true|{...}})
   eval       {"code":"return document.title"}  (requires browser opt-in)
 receive waits up to 120 seconds for Send current tab (set ZEN_BRIDGE_AGENT to
 customize the popup label prefix, default CLI). To compare a region before
@@ -154,6 +160,24 @@ type Info = {
 };
 type Params = Record<string, unknown>;
 type Step = { action: string; files?: string[]; timeoutMs?: number };
+type SnapshotFilter = { pattern: string; regex: RegExp; contextLines: number };
+type SnapshotConfig = { params: Params; filter: SnapshotFilter | null };
+type SnapshotResponse = {
+  title: string;
+  url: string;
+  documentId: string;
+  text: string;
+  offset: number;
+  total: number;
+  nextOffset: number | null;
+  refs: number;
+  visibilityState?: string;
+  readyState?: string;
+  scroll: { y: number; height: number; viewport: number };
+};
+
+const MATCH_CHUNK_CHARS = 30_000;
+const MATCH_MAX_SCAN_CHARS = 180_000;
 
 function webUrl(raw: string) {
   const url = new URL(raw);
@@ -161,13 +185,72 @@ function webUrl(raw: string) {
   return url.href;
 }
 
-async function parameters(cmd: string, raw: string | undefined) {
+function parseSnapshotConfig(value: unknown, path: string): SnapshotConfig {
+  const obj = value === true ? {} : typeof value === "string" ? JSON.parse(value) : value;
+  const prepared = prepareSnapshotParams(obj, path);
+  validateOptions("snapshot", prepared.params);
+  return prepared as SnapshotConfig;
+}
+
+async function parameters(cmd: string, raw: string | undefined, snapshotFlag?: string | boolean) {
   if (raw === "-") {
     raw = "";
     for await (const chunk of process.stdin.setEncoding("utf8")) raw += chunk;
   }
-  const p: Params = JSON.parse(raw ?? "{}");
-  return { p, actBudget: validateOptions(cmd, p) };
+  const parsed = parseCommandPayload(cmd, raw);
+  let snapshotConfig: SnapshotConfig | undefined;
+  let p = parsed as Params;
+
+  if (cmd === "snapshot") {
+    const prepared = prepareSnapshotParams(parsed, "snapshot");
+    p = prepared.params as Params;
+    snapshotConfig = prepared as SnapshotConfig;
+  } else if (cmd === "navigate" && p && typeof p === "object" && !Array.isArray(p)) {
+    const navSnapshot = p.snapshot;
+    if (navSnapshot !== undefined) {
+      if (navSnapshot !== false) {
+        snapshotConfig = parseSnapshotConfig(navSnapshot, "navigate.snapshot");
+      }
+      p = { ...p };
+      delete p.snapshot;
+    }
+    if (snapshotFlag !== undefined) {
+      snapshotConfig = parseSnapshotConfig(snapshotFlag, "navigate --snapshot");
+    }
+  }
+
+  return { p, actBudget: validateOptions(cmd, p), snapshotConfig };
+}
+
+async function readSnapshot(bridge: FirefoxBridge, info: Info, tabId: number, config: SnapshotConfig) {
+  checkSnapshotSupport(info, config.params);
+  if (!config.filter) {
+    return bridge.call<SnapshotResponse>("snapshot", { ...config.params, tabId });
+  }
+  const outMaxChars = typeof config.params.maxChars === "number" && config.params.maxChars > 0
+    ? config.params.maxChars : 10_000;
+  const explicitOffset = typeof config.params.offset === "number" ? config.params.offset : undefined;
+  if (explicitOffset !== undefined) {
+    const page = await bridge.call<SnapshotResponse>("snapshot", { ...config.params, tabId });
+    const filtered = filterSnapshotText(page.text, config.filter, outMaxChars);
+    return buildFilteredSnapshotResponse(page, filtered, page.text.length, page.nextOffset, explicitOffset);
+  }
+  let offset = 0;
+  let fullText = "";
+  let first: SnapshotResponse | undefined;
+  let nextOffset: number | null = null;
+  while (fullText.length < MATCH_MAX_SCAN_CHARS) {
+    const page = await bridge.call<SnapshotResponse>("snapshot", {
+      ...config.params, tabId, offset, maxChars: MATCH_CHUNK_CHARS,
+    });
+    if (!first) first = page;
+    fullText += page.text;
+    nextOffset = page.nextOffset;
+    if (nextOffset === null || !page.text.length) break;
+    offset = nextOffset;
+  }
+  const filtered = filterSnapshotText(fullText, config.filter, outMaxChars);
+  return buildFilteredSnapshotResponse(first!, filtered, fullText.length, nextOffset, undefined);
 }
 
 async function receive(label: string) {
@@ -204,7 +287,7 @@ function describe(info: Info, t: Tab) {
   return { handle: `${info.browserSession}:${t.id}`, title: t.title, url: t.url, active: t.active, discarded: t.discarded, loaded: t.loaded };
 }
 
-async function execute(bridge: FirefoxBridge, cmd: string, arg: string, p: Params, actBudget?: number) {
+async function execute(bridge: FirefoxBridge, cmd: string, arg: string, p: Params, actBudget?: number, snapshotConfig?: SnapshotConfig) {
   const info = await bridge.call<Info>("ping", {});
   if (cmd === "status") return {
     version: info.version, paused: info.paused, handoff: info.tabHandoff, exactWait: info.exactWait,
@@ -215,7 +298,13 @@ async function execute(bridge: FirefoxBridge, cmd: string, arg: string, p: Param
     roleName: !!info.roleName, pointerOffsets: !!info.pointerOffsets, delayMs: !!info.delayMs,
     spaDownload: !!info.spaDownload, snapshotPopovers: !!info.snapshotPopovers,
   };
-  if (cmd === "open") return describe(info, await bridge.call<Tab>("tabs", { action: "open", url: webUrl(arg) }));
+  if (cmd === "open") {
+    const tab = await bridge.call<Tab>("tabs", { action: "open", url: webUrl(arg) });
+    const out = describe(info, tab);
+    if (!snapshotConfig) return out;
+    try { return { ...out, snapshot: await readSnapshot(bridge, info, tab.id, snapshotConfig) }; }
+    catch (e) { return { ...out, snapshot: null, snapshotError: e instanceof Error ? e.message : String(e) }; }
+  }
   if (cmd === "find") {
     if (!arg?.trim()) throw new Error("Supply part of the title or URL");
     const tabs = await bridge.call<Tab[]>("tabs", { action: "list" });
@@ -291,31 +380,42 @@ async function execute(bridge: FirefoxBridge, cmd: string, arg: string, p: Param
     if (shot.scale !== undefined) out.scale = shot.scale;
     return out;
   }
-  if (cmd === "snapshot") checkSnapshotSupport(info, p);
+  if (cmd === "snapshot") return readSnapshot(bridge, info, tabId, snapshotConfig ?? { params: p, filter: null });
   if (cmd === "extract") checkAttributeSupport(info, p.fields);
   if (cmd === "navigate" && p.url !== undefined) p.url = webUrl(String(p.url));
   const timeoutMs = Number(p.timeoutMs ?? 30_000) + 5000;
   const result = await bridge.call<{ status?: string }>(cmd, { ...p, tabId }, { timeoutMs });
+  if (cmd === "navigate" && snapshotConfig) {
+    try { return { ...result, snapshot: await readSnapshot(bridge, info, tabId, snapshotConfig) }; }
+    catch (e) { return { ...result, snapshot: null, snapshotError: e instanceof Error ? e.message : String(e) }; }
+  }
   if (cmd === "extract") checkTableResult(p, result);
   if (cmd === "download" && result.status !== "complete") process.exitCode = 1;
   return result;
 }
 
 async function main() {
-  const [cmd, arg, raw, extra] = process.argv.slice(2);
-  if (!cmd || cmd === "--help") return console.log(help);
-  if (arg === "--help" && raw === undefined) return console.log(cmd === "act" ? actHelp : cmd === "extract" ? extractHelp : help);
-  if (extra !== undefined || (cmd === "status" && arg !== undefined) || (raw !== undefined && ["find", "open", "receive", "activate", "close"].includes(cmd))) {
-    throw new Error("Unexpected argument. Quote the title, URL or JSON as one argument.");
-  }
+  const argv = process.argv.slice(2);
+  const [firstCmd, firstArg, firstRaw] = argv;
+  if (!firstCmd || firstCmd === "--help") return console.log(help);
+  if (firstArg === "--help" && firstRaw === undefined) return console.log(firstCmd === "act" ? actHelp : firstCmd === "extract" ? extractHelp : help);
+  const hint = hintForUnknownCommand(firstCmd);
+  if (hint) throw new Error(hint);
+  const { cmd, arg, raw, snapshotFlag } = parseCliArgs(argv);
   if (cmd === "receive") return console.log(JSON.stringify(await receive(arg || basename(process.cwd()))));
-  const { p, actBudget } = ["status", "find", "open", "activate", "close"].includes(cmd)
-    ? { p: {}, actBudget: undefined } : await parameters(cmd, raw);
+  let p: Params = {};
+  let actBudget: number | undefined;
+  let snapshotConfig: SnapshotConfig | undefined;
+  if (cmd === "open") {
+    if (snapshotFlag !== undefined) snapshotConfig = parseSnapshotConfig(snapshotFlag, "open --snapshot");
+  } else if (!["status", "find", "activate", "close"].includes(cmd)) {
+    ({ p, actBudget, snapshotConfig } = await parameters(cmd, raw, snapshotFlag));
+  }
   const bridge = await FirefoxBridge.connect();
   try {
-    const result = await execute(bridge, cmd, arg, p, actBudget);
+    const result = await execute(bridge, cmd, arg, p, actBudget, snapshotConfig);
     if (cmd === "act" && (result as ActResult).error) {
-      console.error(JSON.stringify(result));
+      console.error(JSON.stringify(formatActFailure(result as ActResult)));
       process.exitCode = 1;
     } else console.log(JSON.stringify(result));
   } finally { bridge.close(); }
